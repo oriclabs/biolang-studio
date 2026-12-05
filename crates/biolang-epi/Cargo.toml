@@ -1,0 +1,22 @@
+[package]
+name = "biolang-epi"
+version = "0.1.0"
+description = "Focused SPSS-style public health & epidemiology desktop workbench powered by BioLang"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/oriclabs/biolang-studio"
+homepage = "https://biolang.dev"
+publish = false
+
+[[bin]]
+name = "biolang-epi"
+path = "src/main.rs"
+
+[dependencies]
+# Lean BioLang engine: pure-Rust SPSS (.sav/.zsav) + Stata (.dta) readers,
+# variable dictionary (TableMeta), and R-verified epidemiology/stats builtins —
+# omitting genomics (bl-bio/noodles), web APIs (bl-apis), Parquet, SQLite, PDF, and GPU.
+bl-core = { git = "https://github.com/oriclabs/biolang", tag = "v1.7.2" }
+bl-runtime = { git = "https://github.com/oriclabs/biolang", tag = "v1.7.2", default-features = false, features = ["zlib"] }
+gpui-kit = "0.12"
+csv = "1"

@@ -29,6 +29,8 @@ pub enum Format {
     Sam,
     Bam,
     BigWig,
+    Sav,
+    Dta,
 }
 
 impl Format {
@@ -39,6 +41,8 @@ impl Format {
         match extension.as_str() {
             "bam" => return Some(Self::Bam),
             "bw" | "bigwig" => return Some(Self::BigWig),
+            "sav" | "zsav" => return Some(Self::Sav),
+            "dta" => return Some(Self::Dta),
             "gz" | "bgz" => {
                 let inner = Path::new(path.file_stem()?)
                     .extension()?
@@ -77,6 +81,8 @@ impl Format {
             Self::Sam => "SAM",
             Self::Bam => "BAM",
             Self::BigWig => "bigWig",
+            Self::Sav => "SPSS .sav",
+            Self::Dta => "Stata .dta",
         }
     }
 
@@ -93,6 +99,8 @@ impl Format {
             Self::Sam => "read_sam",
             Self::Bam => "read_bam",
             Self::BigWig => "read_bigwig",
+            Self::Sav => "read_sav",
+            Self::Dta => "read_dta",
         }
     }
 }
@@ -160,6 +168,8 @@ pub fn load_page(
     match format {
         Format::Bam => return load_bam(path, offset, limit),
         Format::BigWig => return load_bigwig(path, offset, limit),
+        Format::Sav => return load_stat_file(path, true, offset, limit),
+        Format::Dta => return load_stat_file(path, false, offset, limit),
         _ => {}
     }
 
@@ -178,8 +188,64 @@ pub fn load_page(
         Format::Fasta => load_fasta(reader, offset, limit),
         Format::Fastq => load_fastq(reader, offset, limit),
         Format::Sam => load_sam(reader, offset, limit),
-        Format::Bam | Format::BigWig => unreachable!(),
+        Format::Bam | Format::BigWig | Format::Sav | Format::Dta => unreachable!(),
     }
+}
+
+fn load_stat_file(
+    path: &Path,
+    is_sav: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<Loaded, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("Cannot read the file: {error}"))?;
+    let table = if is_sav {
+        bl_runtime::stat_formats::parse_sav_bytes(&bytes)
+    } else {
+        bl_runtime::stat_formats::parse_dta_bytes(&bytes)
+    }
+    .map_err(|error| format!("{error}"))?;
+
+    let total_rows = table.num_rows();
+    let start = offset.min(total_rows);
+    let end = (start + limit).min(total_rows);
+    let truncated = end < total_rows;
+    let types: Vec<&'static str> = table.column_types();
+    let rows: Vec<Vec<String>> = table.rows[start..end]
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(ci, val)| {
+                    if table.is_missing(ci, val) {
+                        if matches!(val, Value::Nil) {
+                            String::new()
+                        } else {
+                            format!("{val} [missing]")
+                        }
+                    } else if let Some(lbl) = table.value_label(ci, val) {
+                        format!("{val} ({lbl})")
+                    } else {
+                        match val {
+                            Value::Nil => String::new(),
+                            Value::Str(s) => s.clone(),
+                            other => format!("{other}"),
+                        }
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    Ok(Loaded {
+        view: TableView {
+            columns: table.columns,
+            types,
+            rows,
+            total_rows,
+        },
+        offset: start,
+        truncated,
+    })
 }
 
 #[derive(Clone, Copy)]

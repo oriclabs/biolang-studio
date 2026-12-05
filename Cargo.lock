@@ -662,6 +662,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "biolang-epi"
+version = "0.1.0"
+dependencies = [
+ "bl-core",
+ "bl-runtime",
+ "csv",
+ "gpui-kit",
+]
+
+[[package]]
 name = "biolang-studio"
 version = "0.1.0"
 dependencies = [
