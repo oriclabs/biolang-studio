@@ -35,6 +35,7 @@ On macOS, use `Cmd` in place of `Ctrl` (except `Ctrl+Space` for completions).
 | Shift+F5 | Stop the run |
 | Enter in the REPL line | Evaluate in the same session |
 | Shift+Alt+F | Format document |
+| Ctrl+Shift+F | Find in workspace files |
 | Ctrl+S / Ctrl+O / Ctrl+Shift+O / Ctrl+N | Save / open file / open folder / new file |
 | Ctrl+W | Close the tab |
 | Ctrl+Space | Show completions |
@@ -53,6 +54,7 @@ when no CLI paths are given.
 - `src/select.rs`: what Ctrl+Enter runs.
 - `src/viewer.rs`, `src/table.rs`, `src/table_stats.rs`: reading tabular, sequence, alignment, and signal files (CSV/TSV, BED, GFF/GTF, VCF, FASTA, FASTQ, SAM, BAM, bigWig, plus `.gz`/`.bgz`), structured/genomic table filtering, and live column statistics with sparkline histograms.
 - `src/bin/biolang_view.rs`: standalone lightweight `biolang-view` file inspector binary.
+- `src/search.rs`: fast recursive Find-in-Files workspace search.
 - `src/terminal.rs`: interactive workspace shell terminal tab (streaming stdout/stderr, `cd` tracking, process kill, command history).
 - `src/git_panel.rs`: Git sidebar tab (branch, status, stage/unstage, inline unified diff preview, commit).
 - `src/genome.rs`: native multi-track Genome Region Track Viewer (BED, GFF, VCF, SAM, BAM, bigWig via `bl-bio` indexed readers + unindexed fallback).

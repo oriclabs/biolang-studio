@@ -358,6 +358,17 @@ fn summarize(value: &Value) -> String {
         Value::List(items) => format!("{} items", group_thousands(items.len())),
         Value::Map(entries) | Value::Record(entries) => format!("{} fields", entries.len()),
         Value::Matrix(matrix) => format!("{} × {}", matrix.nrow, matrix.ncol),
+        Value::DNA(seq) => format!(
+            "{} bp · GC {:.1}%",
+            group_thousands(seq.data.len()),
+            bl_core::bio_core::seq_ops::gc_content(&seq.data) * 100.0
+        ),
+        Value::RNA(seq) => format!(
+            "{} nt · GC {:.1}%",
+            group_thousands(seq.data.len()),
+            bl_core::bio_core::seq_ops::gc_content(&seq.data) * 100.0
+        ),
+        Value::Protein(seq) => format!("{} aa", group_thousands(seq.data.len())),
         Value::Function { .. } => "function".to_string(),
         other => one_line(&other.to_string(), 80),
     }

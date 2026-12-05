@@ -42,6 +42,12 @@ modes.
 - Left-sidebar **Git** tab (`Files | Examples | Help | Git`): branch name,
   staged/unstaged/untracked status, stage/unstage/stage-all, colored inline
   unified diff preview, jump-to-file, and commit.
+- Workspace **Find in Files** (`Ctrl+Shift+F` / `Search` sidebar tab): case
+  toggle, bounded recursive scan across editable files, and click-to-jump to
+  exact line & column.
+- Workspace **Layout Modes** (`Workbench` / `Analysis` / `Focus` via `View`
+  menu or top-bar toggle) plus richer `DNA`/`RNA`/`Protein` variable summaries
+  and one-click `describe` / `summary` actions in the Variables inspector.
 - Interactive **Terminal** tab beside Console (`Console | Terminal`): runs
   workspace shell commands (`bl`, `samtools`, `bcftools`, `git`, etc.) with
   streaming stdout/stderr, persistent `cd` directory tracking, `Up`/`Down`

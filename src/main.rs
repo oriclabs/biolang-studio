@@ -32,6 +32,7 @@ fn keybindings() -> Vec<KeyBinding> {
         KeyBinding::new(primary!("n"), app::NewFile, None),
         KeyBinding::new(primary!("w"), app::CloseTab, None),
         KeyBinding::new("shift-alt-f", app::FormatDocument, None),
+        KeyBinding::new(primary!("shift-f"), app::FindInFiles, None),
         KeyBinding::new(primary!("l"), app::ClearConsole, None),
         KeyBinding::new(
             "ctrl-space",

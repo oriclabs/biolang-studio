@@ -46,10 +46,14 @@ gpui_kit::actions!(
         NewNotebook,
         CloseTab,
         FormatDocument,
+        FindInFiles,
         ClearConsole,
         ClearResults,
         TogglePipeTrace,
         OpenGenomeBrowser,
+        ModeWorkbench,
+        ModeAnalysis,
+        ModeFocus,
         HistoryPrevious,
         HistoryNext,
         TermHistoryPrevious,
@@ -96,6 +100,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Select All", SelectAll),
                 MenuItem::separator(),
                 MenuItem::action("Find", Search),
+                MenuItem::action("Find in Files", FindInFiles),
                 MenuItem::action("Format Document", FormatDocument),
             ],
         ),
@@ -116,6 +121,10 @@ pub fn menus() -> Vec<Menu> {
             "View",
             vec![
                 MenuItem::action("Genome Browser", OpenGenomeBrowser),
+                MenuItem::separator(),
+                MenuItem::action("Workbench Layout", ModeWorkbench),
+                MenuItem::action("Analysis Layout", ModeAnalysis),
+                MenuItem::action("Focus Layout", ModeFocus),
                 MenuItem::separator(),
                 MenuItem::action("Light Theme", ThemeLight),
                 MenuItem::action("Dark Theme", ThemeDark),
@@ -143,6 +152,10 @@ pub struct Studio {
     session: Session,
 
     sidebar: SidebarTab,
+    layout: LayoutMode,
+    search_input: Entity<InputState>,
+    search_case: bool,
+    search_results: crate::search::SearchResults,
     help_search: Entity<InputState>,
     /// The builtin whose details are shown under the help list, by name.
     help_selected: Option<String>,
@@ -237,9 +250,39 @@ enum LineKind {
 #[derive(Clone, Copy, PartialEq)]
 enum SidebarTab {
     Files,
+    Search,
     Examples,
     Help,
     Git,
+}
+
+/// Workspace panel arrangements.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutMode {
+    /// Sidebar + Editor/Console + Inspector/Results.
+    Workbench,
+    /// Editor/Console + wide Inspector/Results (sidebar hidden).
+    Analysis,
+    /// Full-width Editor/Console (both sidebars hidden).
+    Focus,
+}
+
+impl LayoutMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Workbench => "Workbench",
+            Self::Analysis => "Analysis",
+            Self::Focus => "Focus",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Workbench => Self::Analysis,
+            Self::Analysis => Self::Focus,
+            Self::Focus => Self::Workbench,
+        }
+    }
 }
 
 /// The tabs of the top-right inspector pane.
@@ -258,11 +301,18 @@ enum BottomTab {
 
 impl SidebarTab {
     /// In display order; a tab's position here is its index in the tab bar.
-    const ALL: [Self; 4] = [Self::Files, Self::Examples, Self::Help, Self::Git];
+    const ALL: [Self; 5] = [
+        Self::Files,
+        Self::Search,
+        Self::Examples,
+        Self::Help,
+        Self::Git,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Files => "Files",
+            Self::Search => "Search",
             Self::Examples => "Examples",
             Self::Help => "Help",
             Self::Git => "Git",
@@ -273,6 +323,7 @@ impl SidebarTab {
     fn word(self) -> &'static str {
         match self {
             Self::Files => "files",
+            Self::Search => "search",
             Self::Examples => "examples",
             Self::Help => "help",
             Self::Git => "git",
@@ -443,6 +494,8 @@ impl Studio {
             InputState::new(window, cx).placeholder("Evaluate BioLang in this session, then Enter")
         });
 
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find in workspace…"));
         let help_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search builtins"));
         let git_commit_input =
@@ -492,6 +545,11 @@ impl Studio {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.run_workspace_search(cx);
+                }
+            }),
             cx.subscribe_in(&repl, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.run_repl(window, cx);
@@ -514,6 +572,10 @@ impl Studio {
             sidebar: crate::settings::load_sidebar()
                 .and_then(|word| SidebarTab::from_word(&word))
                 .unwrap_or(SidebarTab::Files),
+            layout: LayoutMode::Workbench,
+            search_input,
+            search_case: false,
+            search_results: crate::search::SearchResults::default(),
             help_search,
             help_selected: None,
             workspace: None,
@@ -1129,6 +1191,70 @@ impl Studio {
                 self.git_diff = crate::git_panel::diff(root, path, *staged);
             }
         }
+    }
+
+    fn find_in_files(&mut self, _: &FindInFiles, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout != LayoutMode::Workbench {
+            self.layout = LayoutMode::Workbench;
+        }
+        self.sidebar = SidebarTab::Search;
+        crate::settings::save_sidebar(self.sidebar.word());
+        self.search_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn run_workspace_search(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = &self.workspace else {
+            self.status = "Open a folder before searching workspace files".into();
+            cx.notify();
+            return;
+        };
+        let query = self.search_input.read(cx).value().to_string();
+        self.search_results = crate::search::find_in_files(root, &query, self.search_case);
+        self.status = if query.trim().is_empty() {
+            "Ready".into()
+        } else {
+            format!(
+                "{} matches across {} files",
+                self.search_results.matches.len(),
+                self.search_results.files_searched
+            )
+            .into()
+        };
+        cx.notify();
+    }
+
+    fn open_search_match(
+        &mut self,
+        hit: &crate::search::SearchMatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_path(&hit.path, true, window, cx);
+        if let Some(editor) = self.active_editor() {
+            let pos = Position::new(hit.line.saturating_sub(1) as u32, hit.column as u32);
+            editor.update(cx, |editor, cx| {
+                editor.set_cursor_position(pos, window, cx);
+                editor.focus(window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn set_layout(&mut self, layout: LayoutMode, cx: &mut Context<Self>) {
+        self.layout = layout;
+        self.status = format!("Layout: {}", layout.label()).into();
+        cx.notify();
+    }
+
+    fn run_variable_helper(&mut self, expr: String, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        self.push_line(&format!("bl> {expr}"), LineKind::Input);
+        self.last_run_was_script = false;
+        self.start(expr, None, true, 0, cx);
     }
 
     fn git_refresh(&mut self, cx: &mut Context<Self>) {
@@ -2669,6 +2795,15 @@ impl Studio {
             .child(self.menu_bar.clone())
             .child(div().flex_1().text_center().text_sm().child(title))
             .child(
+                Button::new("layout-toggle")
+                    .small()
+                    .ghost()
+                    .label(self.layout.label())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_layout(this.layout.next(), cx)
+                    })),
+            )
+            .child(
                 Button::new("pipe-xray-toggle")
                     .small()
                     .ghost()
@@ -2697,6 +2832,7 @@ impl Studio {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.sidebar {
             SidebarTab::Files => self.render_files(cx).into_any_element(),
+            SidebarTab::Search => self.render_search(cx).into_any_element(),
             SidebarTab::Examples => self.render_examples(cx).into_any_element(),
             SidebarTab::Help => self.render_help(cx).into_any_element(),
             SidebarTab::Git => self.render_git(cx).into_any_element(),
@@ -2722,6 +2858,108 @@ impl Studio {
                     ),
             )
             .child(div().flex_1().min_h_0().child(body))
+    }
+
+    fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let hover_bg = theme.list_hover;
+        let mono = theme.mono_font_family.clone();
+
+        let summary = if self.workspace.is_none() {
+            "Open a folder to search files.".to_string()
+        } else if self.search_results.files_searched == 0 {
+            "Type a query and press Enter.".to_string()
+        } else if self.search_results.truncated {
+            format!(
+                "{}+ matches (capped)",
+                self.search_results.matches.len()
+            )
+        } else {
+            format!(
+                "{} matches in {} files",
+                self.search_results.matches.len(),
+                self.search_results.files_searched
+            )
+        };
+
+        let hit_rows: Vec<_> = self
+            .search_results
+            .matches
+            .iter()
+            .enumerate()
+            .map(|(index, hit)| {
+                let hit_clone = hit.clone();
+                v_flex()
+                    .id(("search-hit", index))
+                    .px_2()
+                    .py_1()
+                    .gap_0p5()
+                    .border_b_1()
+                    .border_color(border.opacity(0.5))
+                    .cursor_pointer()
+                    .hover(move |row| row.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_search_match(&hit_clone, window, cx)
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .truncate()
+                            .child(format!("{}:{}", hit.rel_path, hit.line)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .truncate()
+                            .child(hit.preview.clone()),
+                    )
+            })
+            .collect();
+
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .p_2()
+                    .gap_1()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.search_input).small()))
+                    .child(
+                        Button::new("search-case")
+                            .small()
+                            .ghost()
+                            .label(if self.search_case { "Aa✓" } else { "Aa" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.search_case = !this.search_case;
+                                this.run_workspace_search(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("search-go")
+                            .small()
+                            .ghost()
+                            .label("Find")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_workspace_search(cx)
+                            })),
+                    ),
+            )
+            .child(panel_heading(summary, cx))
+            .child(
+                div()
+                    .id("search-results")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(hit_rows),
+            )
     }
 
     fn render_git(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4658,9 +4896,15 @@ impl Studio {
             })
             .children(self.variables.iter().enumerate().map(|(index, variable)| {
                 let name = variable.name.clone();
+                let quick_action: Option<(&'static str, String)> = match variable.kind.as_str() {
+                    "Table" => Some(("describe", format!("describe({})", variable.name))),
+                    "List" => Some(("summary", format!("summary({})", variable.name))),
+                    _ => None,
+                };
                 h_flex()
                     .id(("variable", index))
                     .cursor_pointer()
+                    .items_center()
                     .hover(|row| row.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.view_variable(&name, cx)
@@ -4685,6 +4929,18 @@ impl Studio {
                             .text_color(muted)
                             .child(variable.summary.clone()),
                     )
+                    .when_some(quick_action, |row, (label, expr)| {
+                        row.child(
+                            Button::new(("var-quick", index))
+                                .small()
+                                .ghost()
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.run_variable_helper(expr.clone(), cx);
+                                })),
+                        )
+                    })
             }))
     }
 
@@ -5253,10 +5509,20 @@ impl Render for Studio {
             .on_action(cx.listener(Self::new_notebook))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::format_document))
+            .on_action(cx.listener(Self::find_in_files))
             .on_action(cx.listener(Self::clear_console))
             .on_action(cx.listener(Self::clear_results))
             .on_action(cx.listener(Self::toggle_pipe_trace))
             .on_action(cx.listener(Self::open_genome_browser))
+            .on_action(cx.listener(|this, _: &ModeWorkbench, _, cx| {
+                this.set_layout(LayoutMode::Workbench, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ModeAnalysis, _, cx| {
+                this.set_layout(LayoutMode::Analysis, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ModeFocus, _, cx| {
+                this.set_layout(LayoutMode::Focus, cx)
+            }))
             .on_action(cx.listener(Self::copy_console))
             .on_action(cx.listener(Self::stop_run))
             .on_action(cx.listener(Self::run_selection))
@@ -5274,11 +5540,11 @@ impl Render for Studio {
             }))
             .child(self.render_toolbar(cx))
             .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("columns")
+                div().flex_1().min_h_0().child(match self.layout {
+                    LayoutMode::Workbench => h_resizable("columns-workbench")
                         .child(
                             resizable_panel()
-                                .size(px(230.))
+                                .size(px(235.))
                                 .child(self.render_sidebar(cx)),
                         )
                         .child(
@@ -5312,8 +5578,55 @@ impl Render for Studio {
                                     )
                                     .child(resizable_panel().child(self.render_results(cx))),
                             ),
-                        ),
-                ),
+                        )
+                        .into_any_element(),
+                    LayoutMode::Analysis => h_resizable("columns-analysis")
+                        .child(
+                            resizable_panel().child(
+                                v_resizable("work-analysis")
+                                    .child(resizable_panel().child(
+                                        div().size_full().relative().child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .child(self.render_documents(cx)),
+                                        ),
+                                    ))
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(240.))
+                                            .child(self.render_bottom_pane(cx)),
+                                    ),
+                            ),
+                        )
+                        .child(
+                            resizable_panel().size(px(560.)).child(
+                                v_resizable("inspect-analysis")
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(240.))
+                                            .child(self.render_inspector(cx)),
+                                    )
+                                    .child(resizable_panel().child(self.render_results(cx))),
+                            ),
+                        )
+                        .into_any_element(),
+                    LayoutMode::Focus => v_resizable("work-focus")
+                        .child(resizable_panel().child(
+                            div().size_full().relative().child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .child(self.render_documents(cx)),
+                            ),
+                        ))
+                        .child(
+                            resizable_panel()
+                                .size(px(220.))
+                                .child(self.render_bottom_pane(cx)),
+                        )
+                        .into_any_element(),
+                }),
             )
             .child(self.render_status(cx))
     }

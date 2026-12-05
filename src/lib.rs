@@ -12,6 +12,7 @@ pub mod library;
 pub mod notebook;
 pub mod pipe_xray;
 pub mod plot_export;
+pub mod search;
 pub mod select;
 pub mod session;
 pub mod settings;
