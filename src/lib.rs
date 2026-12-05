@@ -4,6 +4,7 @@
 pub mod api_client;
 pub mod app;
 pub mod complete;
+pub mod editor_lsp;
 pub mod files;
 pub mod genome;
 pub mod git_panel;

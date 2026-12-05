@@ -40,6 +40,16 @@ fn keybindings() -> Vec<KeyBinding> {
             gpui_kit::component::input::ShowCompletions,
             Some("Input && mode == editor"),
         ),
+        KeyBinding::new(
+            "f12",
+            gpui_kit::component::input::GoToDefinition,
+            Some("Input && mode == editor"),
+        ),
+        KeyBinding::new(
+            primary!("k"),
+            gpui_kit::component::input::ShowHover,
+            Some("Input && mode == editor"),
+        ),
         // Only in the REPL, Terminal, and Command Palette input lines. Bound
         // after the toolkit's own keys, so these win over cursor movement there.
         KeyBinding::new("up", app::HistoryPrevious, Some("Repl > Input")),

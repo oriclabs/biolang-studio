@@ -87,6 +87,8 @@ pub struct Variable {
     pub name: String,
     pub kind: String,
     pub summary: String,
+    /// Table column names or Record keys, used for dot-completions and hover docs.
+    pub fields: Vec<String>,
 }
 
 pub struct Session {
@@ -363,10 +365,23 @@ fn variables(interpreter: &Interpreter, builtins: &HashSet<String>) -> Vec<Varia
             name: name.to_string(),
             kind: value.type_of().to_string(),
             summary: summarize(value),
+            fields: extract_fields(value),
         })
         .collect();
     variables.sort_by(|left, right| left.name.cmp(&right.name));
     variables
+}
+
+fn extract_fields(value: &Value) -> Vec<String> {
+    match value {
+        Value::Table(table) => table.columns.iter().take(128).cloned().collect(),
+        Value::Record(map) => {
+            let mut keys: Vec<String> = map.keys().take(128).cloned().collect();
+            keys.sort();
+            keys
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn summarize(value: &Value) -> String {

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    CompletionProvider, Rope, Copy, Cut, Editor, EditorState, Input, InputEvent, InputState, Paste, Position, Redo, Search,
-    SelectAll, Undo,
+    CompletionProvider, Copy, Cut, DefinitionProvider, Editor, EditorState, HoverProvider, Input,
+    InputEvent, InputState, Paste, Position, Redo, Rope, Search, SelectAll, Undo,
 };
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::menu::AppMenuBar;
@@ -204,9 +204,9 @@ pub struct Studio {
     term_history: crate::history::History,
 
     variables: Vec<Variable>,
-    /// The same variables as (name, description), shared with the editors'
-    /// completion provider.
-    known_variables: std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>,
+    /// The same live session variables (including table columns & record keys),
+    /// shared with the editors' completion, hover, and definition providers.
+    known_variables: std::rc::Rc<std::cell::RefCell<Vec<Variable>>>,
     inspector: InspectorTab,
     /// Collect per-stage `|>` metrics on each run.
     trace_pipes: bool,
@@ -287,6 +287,22 @@ impl LayoutMode {
             Self::Workbench => "Workbench",
             Self::Analysis => "Analysis",
             Self::Focus => "Focus",
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Workbench => "workbench",
+            Self::Analysis => "analysis",
+            Self::Focus => "focus",
+        }
+    }
+
+    fn from_word(word: &str) -> Self {
+        match word.trim() {
+            "analysis" => Self::Analysis,
+            "focus" => Self::Focus,
+            _ => Self::Workbench,
         }
     }
 
@@ -626,7 +642,7 @@ impl Studio {
             sidebar: crate::settings::load_sidebar()
                 .and_then(|word| SidebarTab::from_word(&word))
                 .unwrap_or(SidebarTab::Files),
-            layout: LayoutMode::Workbench,
+            layout: LayoutMode::from_word(&saved_workspace.layout),
             search_input,
             search_case: false,
             search_results: crate::search::SearchResults::default(),
@@ -808,15 +824,7 @@ impl Studio {
                         self.inspector = InspectorTab::PipeXRay;
                     }
                 }
-                *self.known_variables.borrow_mut() = variables
-                    .iter()
-                    .map(|variable| {
-                        (
-                            variable.name.to_string(),
-                            format!("{} {}", variable.kind, variable.summary),
-                        )
-                    })
-                    .collect();
+                *self.known_variables.borrow_mut() = variables.clone();
                 self.variables = variables;
                 let seconds = elapsed.as_secs_f64();
                 let took = if seconds < 1.0 {
@@ -1022,6 +1030,7 @@ impl Studio {
             open_tabs,
             active_tab: self.active_path(),
             trace_pipes: self.trace_pipes,
+            layout: self.layout.word().to_string(),
         };
         crate::settings::save_workspace(&state);
     }
@@ -1241,7 +1250,7 @@ impl Studio {
         self.repl
             .update(cx, |repl, cx| repl.set_value("", window, cx));
         self.history.push(&source);
-        self.history.save();
+        self.history.save_for_project(self.workspace.as_deref());
         self.push_line(&format!("bl> {source}"), LineKind::Input);
         self.last_run_was_script = false;
         self.start(
@@ -1492,6 +1501,8 @@ impl Studio {
     // ---- files -----------------------------------------------------------
 
     fn set_workspace(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        // Persist departing project's workspace & REPL history before switching.
+        self.persist_workspace();
         // Scripts name their data relative to the project, so the project is
         // the working directory of the session.
         if let Err(error) = std::env::set_current_dir(&root) {
@@ -1506,8 +1517,39 @@ impl Studio {
         self.git_selected = None;
         self.git_diff.clear();
         self.term_cwd = root.clone();
+        self.history = crate::history::History::load_for_project(Some(&root));
         self.workspace = Some(root);
         self.persist_workspace();
+        cx.notify();
+    }
+
+    /// Switch to project folder `root` and restore any saved per-project
+    /// layout, Pipe X-Ray setting, open tabs, and REPL history.
+    fn switch_project(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = crate::settings::load_project_workspace(&root);
+        self.restoring_workspace = true;
+        self.set_workspace(root.clone(), cx);
+        if let Some(state) = saved {
+            self.layout = LayoutMode::from_word(&state.layout);
+            self.trace_pipes = state.trace_pipes;
+            for tab in &state.open_tabs {
+                if tab.path.is_file() {
+                    self.open_path(&tab.path, tab.as_text, window, cx);
+                }
+            }
+            if let Some(active_path) = state.active_tab {
+                if let Some(index) = self
+                    .docs
+                    .iter()
+                    .position(|doc| doc.path.as_deref() == Some(active_path.as_path()))
+                {
+                    self.activate(index, cx);
+                }
+            }
+        }
+        self.restoring_workspace = false;
+        self.persist_workspace();
+        self.status = format!("Opened project {}", file_name(&root)).into();
         cx.notify();
     }
 
@@ -1572,6 +1614,7 @@ impl Studio {
 
     fn set_layout(&mut self, layout: LayoutMode, cx: &mut Context<Self>) {
         self.layout = layout;
+        self.persist_workspace();
         self.status = format!("Layout: {}", layout.label()).into();
         cx.notify();
     }
@@ -1749,9 +1792,13 @@ impl Studio {
                 cx,
             );
             if is_biolang {
-                editor.lsp_mut().completion_provider = Some(std::rc::Rc::new(Completions {
+                let lsp = std::rc::Rc::new(Completions {
                     variables: self.known_variables.clone(),
-                }));
+                });
+                let editor_lsp = editor.lsp_mut();
+                editor_lsp.completion_provider = Some(lsp.clone());
+                editor_lsp.hover_provider = Some(lsp.clone());
+                editor_lsp.definition_provider = Some(lsp);
             }
             editor
         });
@@ -2326,9 +2373,13 @@ impl Studio {
                 cx,
             );
             if is_code {
-                editor.lsp_mut().completion_provider = Some(std::rc::Rc::new(Completions {
+                let lsp = std::rc::Rc::new(Completions {
                     variables: self.known_variables.clone(),
-                }));
+                });
+                let editor_lsp = editor.lsp_mut();
+                editor_lsp.completion_provider = Some(lsp.clone());
+                editor_lsp.hover_provider = Some(lsp.clone());
+                editor_lsp.definition_provider = Some(lsp);
             }
             editor
         });
@@ -2937,17 +2988,19 @@ impl Studio {
         );
     }
 
-    fn open_folder(&mut self, _: &OpenFolder, _: &mut Window, cx: &mut Context<Self>) {
+    fn open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Open folder".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
                 if let Some(path) = paths.into_iter().next() {
-                    let _ = this.update(cx, |this, cx| this.set_workspace(path, cx));
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.switch_project(path, window, cx)
+                    });
                 }
             }
         })
@@ -7142,9 +7195,9 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// Completions for a script editor: see [`crate::complete`].
+/// Completions, hover documentation, and go-to-definition for BioLang editors.
 struct Completions {
-    variables: std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>,
+    variables: std::rc::Rc<std::cell::RefCell<Vec<Variable>>>,
 }
 
 impl CompletionProvider for Completions {
@@ -7157,7 +7210,7 @@ impl CompletionProvider for Completions {
         _: &mut App,
     ) -> Task<gpui_kit::Result<lsp_types::CompletionResponse>> {
         let source = text.to_string();
-        let found = crate::complete::candidates(&source, offset, &self.variables.borrow());
+        let found = crate::complete::candidates_with_vars(&source, offset, &self.variables.borrow());
         // Each item says what it replaces, so choosing one swaps the whole
         // word even when the menu opened part-way through typing it.
         let start = crate::complete::prefix_start(&source, offset);
@@ -7170,6 +7223,7 @@ impl CompletionProvider for Completions {
                     crate::complete::Kind::Variable | crate::complete::Kind::Name => {
                         lsp_types::CompletionItemKind::VARIABLE
                     }
+                    crate::complete::Kind::Field => lsp_types::CompletionItemKind::FIELD,
                     crate::complete::Kind::Function => lsp_types::CompletionItemKind::FUNCTION,
                     crate::complete::Kind::Keyword => lsp_types::CompletionItemKind::KEYWORD,
                 }),
@@ -7192,7 +7246,64 @@ impl CompletionProvider for Completions {
         !new_text.is_empty()
             && new_text
                 .chars()
-                .all(|character| character.is_alphanumeric() || character == '_')
+                .all(|character| character.is_alphanumeric() || character == '_' || character == '.')
+    }
+}
+
+impl HoverProvider for Completions {
+    fn hover(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Task<gpui_kit::Result<Option<lsp_types::Hover>>> {
+        let source = text.to_string();
+        let hover = crate::editor_lsp::hover_markdown(&source, offset, &self.variables.borrow())
+            .map(|(markdown, range)| lsp_types::Hover {
+                contents: lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
+                    kind: lsp_types::MarkupKind::Markdown,
+                    value: markdown,
+                }),
+                range: Some(lsp_types::Range::new(
+                    position_of(&source, range.start),
+                    position_of(&source, range.end),
+                )),
+            });
+        Task::ready(Ok(hover))
+    }
+}
+
+impl DefinitionProvider for Completions {
+    fn definitions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Task<gpui_kit::Result<Vec<lsp_types::LocationLink>>> {
+        let source = text.to_string();
+        let mut links = Vec::new();
+        if let Some((origin, full, name)) = crate::editor_lsp::find_definition(&source, offset) {
+            if let Ok(uri) = "file:///current.bl".parse::<lsp_types::Uri>() {
+                links.push(lsp_types::LocationLink {
+                    origin_selection_range: Some(lsp_types::Range::new(
+                        position_of(&source, origin.start),
+                        position_of(&source, origin.end),
+                    )),
+                    target_uri: uri,
+                    target_range: lsp_types::Range::new(
+                        position_of(&source, full.start),
+                        position_of(&source, full.end),
+                    ),
+                    target_selection_range: lsp_types::Range::new(
+                        position_of(&source, name.start),
+                        position_of(&source, name.end),
+                    ),
+                });
+            }
+        }
+        Task::ready(Ok(links))
     }
 }
 

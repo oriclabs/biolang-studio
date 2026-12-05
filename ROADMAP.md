@@ -91,19 +91,23 @@ modes.
   40; View > Clear Tables and Plots empties it), a plot opens large in a
   centre tab, copies directly to the clipboard as PNG or SVG, and saves as SVG
   or PNG with selectable 1× / 2× / 4× export scales.
-- Autocomplete while typing and on Ctrl+Space: session variables first, then
-  names in the file, then builtins (with signatures) and keywords. Syntax
-  errors are underlined as you type. Both use `bl-language`, the services the
-  LSP and the browser editors share.
+- **Editor intelligence** in both `.bl` scripts and `.bln` notebook code cells:
+  autocomplete while typing and on `Ctrl+Space` (including `.` completions for
+  live `Table` columns, `Record` fields, and `|row| row.` pipe lambdas), inline
+  **Hover Documentation** (mouse hover or `Ctrl+K` showing builtin signatures,
+  live session variables with column lists, and local `#` doc-comments),
+  **Go-to-Definition** (`F12` or `Ctrl+Click` / `Cmd+Click`), and live syntax
+  error underlines via `bl-language`.
+- **Project-scoped workspace memory**: each opened project folder remembers its
+  own open tabs, active tab, layout mode (`Workbench` / `Analysis` / `Focus`),
+  Pipe X-Ray preference, and project-scoped REPL command history across
+  restarts and folder switches.
 
 ## Next: everyday features
 
-1. Editor intelligence, remaining: completions after a dot (fields and
-   columns), hover documentation, go to definition, and warnings beyond syntax
-   errors. These need `bl-lsp`'s analysis, which is a binary today and would
-   have to expose a library.
-2. Projects: a folder remembers its open files, layout, and history.
-3. Downloadable packs: an index hosted on lang.bio, a local cache folder, and
+1. Semantic warnings beyond syntax errors (unused variables, type/arity
+   checks) once `bl-lsp`'s analysis exposes a library crate.
+2. Downloadable packs: an index hosted on lang.bio, a local cache folder, and
    an Available / Installed list in the Examples tab, with the same fetch in
    the CLI. The small built-in examples stay so the tab works offline. This is
    for content that cannot or should not be embedded (the Rosalind packs are
