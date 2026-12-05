@@ -11,6 +11,43 @@ use resvg::{tiny_skia, usvg};
 /// screen and at print size without making an enormous file.
 pub const SCALE: f32 = 2.0;
 
+/// Common PNG export resolution presets (relative to SVG logical units).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalePreset {
+    /// 1× logical size (fast, compact for chat/web).
+    Standard1x,
+    /// 2× logical size (crisp Retina / slide quality).
+    Retina2x,
+    /// 4× logical size (high-DPI journal / poster print quality).
+    Print4x,
+}
+
+impl ScalePreset {
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Standard1x => 1.0,
+            Self::Retina2x => 2.0,
+            Self::Print4x => 4.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard1x => "1×",
+            Self::Retina2x => "2×",
+            Self::Print4x => "4×",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Standard1x => Self::Retina2x,
+            Self::Retina2x => Self::Print4x,
+            Self::Print4x => Self::Standard1x,
+        }
+    }
+}
+
 /// System fonts scanned once per process; axis labels and titles are text and
 /// would be dropped without them, and rescanning every export is slow.
 static SYSTEM_FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
@@ -66,6 +103,18 @@ mod tests {
             (right.red(), right.green(), right.blue(), right.alpha()),
             (255, 255, 255, 255)
         );
+    }
+
+    #[test]
+    fn scale_presets_cycle_through_expected_factors() {
+        let mut p = ScalePreset::Retina2x;
+        assert_eq!((p.scale(), p.label()), (2.0, "2×"));
+        p = p.next();
+        assert_eq!((p.scale(), p.label()), (4.0, "4×"));
+        p = p.next();
+        assert_eq!((p.scale(), p.label()), (1.0, "1×"));
+        p = p.next();
+        assert_eq!(p, ScalePreset::Retina2x);
     }
 
     #[test]

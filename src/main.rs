@@ -2,23 +2,9 @@
 // window behind it. Debug builds keep the console for panics and logs.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
-mod complete;
-mod files;
-mod highlight;
-mod history;
-mod library;
-mod pipe_xray;
-mod plot_export;
-mod select;
-mod session;
-mod settings;
-mod table;
-mod table_stats;
-mod viewer;
-
 use std::path::PathBuf;
 
+use biolang_studio::{app, settings};
 use gpui_kit::{px, size, App, AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions};
 
 #[cfg(target_os = "macos")]

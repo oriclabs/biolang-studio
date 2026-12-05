@@ -9,8 +9,9 @@ runs, so the inspector shows them and the REPL continues from a script's state.
 ## Run
 
 ```
-cargo run -- path/to/project      # or files to open, or nothing
-cargo run -- --run script.bl      # open a script and run it
+cargo run --bin biolang-studio -- path/to/project      # or files to open, or nothing
+cargo run --bin biolang-studio -- --run script.bl      # open a script and run it
+cargo run --bin biolang-view -- calls.vcf.gz reads.bam # standalone bio file viewer
 ```
 
 `rust-toolchain.toml` pins Rust 1.100.1, which GPUI needs.
@@ -49,8 +50,9 @@ Light, dark, or system theme is under View and is remembered.
 - `src/highlight.rs`: syntax colouring.
 - `src/select.rs`: what Ctrl+Enter runs.
 - `src/viewer.rs`, `src/table.rs`, `src/table_stats.rs`: reading tabular, sequence, alignment, and signal files (CSV/TSV, BED, GFF/GTF, VCF, FASTA, FASTQ, SAM, BAM, bigWig, plus `.gz`/`.bgz`), structured/genomic table filtering, and live column statistics with sparkline histograms.
+- `src/bin/biolang_view.rs`: standalone lightweight `biolang-view` file inspector binary.
 - `src/pipe_xray.rs`: per-stage `|>` row counts, retention, timings, and click-to-jump tracing.
-- `src/plot_export.rs`: PNG export of plots.
+- `src/plot_export.rs`: PNG export (1× / 2× / 4× presets) and clipboard copy for plots.
 - `src/complete.rs`: what autocomplete offers.
 - `src/history.rs`: REPL command history.
 - `src/library.rs`: embedded examples and the builtin reference.

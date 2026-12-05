@@ -175,6 +175,8 @@ pub struct Studio {
     /// Results received but not yet given UI state, which needs a window.
     pending: Vec<ResultView>,
     selected_result: usize,
+    /// Export resolution preset for `Copy PNG` and `Save PNG…`.
+    png_preset: crate::plot_export::ScalePreset,
 
     running: bool,
     status: SharedString,
@@ -264,7 +266,9 @@ enum DocKind {
         /// table popped into its own centre tab.
         format: Option<viewer::Format>,
         pane: TablePane,
-        /// The file has more rows than the viewer read.
+        /// 0-based starting row index of this page inside the file.
+        offset: usize,
+        /// The file has more rows after this page.
         truncated: bool,
     },
     Image(Arc<Image>),
@@ -391,6 +395,7 @@ impl Studio {
             results: Vec::new(),
             pending: Vec::new(),
             selected_result: 0,
+            png_preset: crate::plot_export::ScalePreset::Retina2x,
             running: false,
             focus_editor: true,
             status: "Ready".into(),
@@ -918,6 +923,7 @@ impl Studio {
                         DocKind::Table {
                             format: Some(format),
                             pane,
+                            offset: loaded.offset,
                             truncated: loaded.truncated,
                         },
                     );
@@ -1315,9 +1321,53 @@ impl Studio {
             DocKind::Table {
                 format: None,
                 pane,
+                offset: 0,
                 truncated: false,
             },
         );
+        cx.notify();
+    }
+
+    /// Load a different page of a large viewed file without closing the tab.
+    fn load_table_page(
+        &mut self,
+        id: usize,
+        new_offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.doc_index(id) else {
+            return;
+        };
+        let (Some(path), DocKind::Table {
+            format: Some(format),
+            pane,
+            ..
+        }) = (&self.docs[index].path, &self.docs[index].kind)
+        else {
+            return;
+        };
+        let path = path.clone();
+        let format = *format;
+        let keep_stats = pane.state.read(cx).delegate().show_stats;
+        let name = file_name(&path);
+        match viewer::load_page(&path, format, new_offset, viewer::MAX_ROWS) {
+            Ok(loaded) => {
+                let pane = Self::table_pane(Arc::new(loaded.view), window, cx);
+                if keep_stats {
+                    pane.state
+                        .update(cx, |state, _| state.delegate_mut().toggle_stats());
+                }
+                self.docs[index].kind = DocKind::Table {
+                    format: Some(format),
+                    pane,
+                    offset: loaded.offset,
+                    truncated: loaded.truncated,
+                };
+                self.status = format!("Viewing {name}").into();
+            }
+            Err(error) => self.status = format!("{name}: {error}").into(),
+        }
         cx.notify();
     }
 
@@ -1348,12 +1398,49 @@ impl Studio {
         cx.notify();
     }
 
+    /// Copy a plot to the system clipboard as a PNG image (at the chosen
+    /// export scale) or as raw SVG markup.
+    fn copy_plot(&mut self, index: usize, kind: PlotFile, cx: &mut Context<Self>) {
+        let Some(Shown::Plot { svg, .. }) = self.results.get(index) else {
+            return;
+        };
+        match kind {
+            PlotFile::Svg => {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(svg.to_string()));
+                self.status = "Plot SVG copied to clipboard".into();
+            }
+            PlotFile::Png => {
+                let scale = self.png_preset.scale();
+                match crate::plot_export::png(svg, scale) {
+                    Ok(bytes) => {
+                        let image = Image::from_bytes(ImageFormat::Png, bytes);
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&image));
+                        self.status = format!(
+                            "Plot PNG ({}) copied to clipboard",
+                            self.png_preset.label()
+                        )
+                        .into();
+                    }
+                    Err(error) => self.status = format!("Cannot copy PNG: {error}").into(),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn cycle_png_preset(&mut self, cx: &mut Context<Self>) {
+        self.png_preset = self.png_preset.next();
+        self.status = format!("PNG export scale: {}", self.png_preset.label()).into();
+        cx.notify();
+    }
+
     /// Ask where to save a plot, then write it there.
     fn save_plot(&mut self, index: usize, kind: PlotFile, cx: &mut Context<Self>) {
         let Some(Shown::Plot { svg, .. }) = self.results.get(index) else {
             return;
         };
         let svg = svg.clone();
+        let scale = self.png_preset.scale();
         let directory = self
             .workspace
             .clone()
@@ -1371,7 +1458,7 @@ impl Studio {
             let written = match kind {
                 PlotFile::Svg => std::fs::write(&path, svg.as_bytes()).map_err(|e| e.to_string()),
                 PlotFile::Png => {
-                    crate::plot_export::png(&svg, crate::plot_export::SCALE).and_then(|bytes| {
+                    crate::plot_export::png(&svg, scale).and_then(|bytes| {
                         std::fs::write(&path, bytes).map_err(|error| error.to_string())
                     })
                 }
@@ -1727,6 +1814,7 @@ impl Studio {
                 DocKind::Table {
                     format,
                     pane,
+                    offset,
                     truncated,
                 } => {
                     let (shown, show_stats, stats) = {
@@ -1734,11 +1822,16 @@ impl Studio {
                         (grid.shown(), grid.show_stats, grid.stats.clone())
                     };
                     let id = doc.id;
+                    let offset = *offset;
+                    let truncated = *truncated;
+                    let paged = format.is_some() && (offset > 0 || truncated);
                     let path = doc.path.clone();
                     let state_for_stats = pane.state.clone();
                     let filter_for_stats = pane.filter.clone();
                     let caption = match format {
-                        Some(format) => viewer_caption(*format, &pane.view, shown, *truncated),
+                        Some(format) => {
+                            viewer_caption(*format, &pane.view, offset, shown, truncated)
+                        }
                         None => table_caption(&pane.view, shown),
                     };
                     v_flex()
@@ -1760,6 +1853,32 @@ impl Studio {
                                         .text_color(muted)
                                         .child(caption),
                                 )
+                                .when(paged, |bar| {
+                                    bar.when(offset > 0, |bar| {
+                                        let prev = offset.saturating_sub(viewer::MAX_ROWS);
+                                        bar.child(
+                                            Button::new(("doc-prev", id))
+                                                .small()
+                                                .ghost()
+                                                .label("◀ Prev")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.load_table_page(id, prev, window, cx)
+                                                })),
+                                        )
+                                    })
+                                    .when(truncated, |bar| {
+                                        let next = offset + viewer::MAX_ROWS;
+                                        bar.child(
+                                            Button::new(("doc-next", id))
+                                                .small()
+                                                .ghost()
+                                                .label("Next ▶")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.load_table_page(id, next, window, cx)
+                                                })),
+                                        )
+                                    })
+                                })
                                 .child(div().w(px(240.)).child(Input::new(&pane.filter).small()))
                                 .child(
                                     Button::new(("doc-stats", id))
@@ -2215,6 +2334,7 @@ impl Studio {
             }
             Some(Shown::Plot { image, .. }) => {
                 let index = self.selected_result;
+                let scale_label = self.png_preset.label();
                 v_flex()
                     .size_full()
                     .child(
@@ -2227,9 +2347,36 @@ impl Studio {
                                 Button::new("plot-open")
                                     .small()
                                     .ghost()
-                                    .label("Open in Tab")
+                                    .label("Tab")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_plot_in_tab(index, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("plot-copy-png")
+                                    .small()
+                                    .ghost()
+                                    .label("Copy PNG")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_plot(index, PlotFile::Png, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("plot-copy-svg")
+                                    .small()
+                                    .ghost()
+                                    .label("Copy SVG")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_plot(index, PlotFile::Svg, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("plot-scale")
+                                    .small()
+                                    .ghost()
+                                    .label(format!("PNG {scale_label}"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cycle_png_preset(cx)
                                     })),
                             )
                             .child(
@@ -2636,14 +2783,29 @@ fn image_format(path: &Path) -> Option<ImageFormat> {
     })
 }
 
-fn viewer_caption(format: viewer::Format, view: &TableView, shown: usize, truncated: bool) -> String {
-    let rows = group_thousands(view.rows.len());
+fn viewer_caption(
+    format: viewer::Format,
+    view: &TableView,
+    offset: usize,
+    shown: usize,
+    truncated: bool,
+) -> String {
     let columns = view.columns.len();
     let format = format.label();
-    let mut caption = if truncated {
-        format!("{format} · first {rows} rows × {columns} cols; the file has more")
+    let mut caption = if offset > 0 || truncated {
+        let start = offset + usize::from(!view.rows.is_empty());
+        let end = offset + view.rows.len();
+        let more = if truncated { " (more)" } else { "" };
+        format!(
+            "{format} · rows {}–{} × {columns} cols{more}",
+            group_thousands(start),
+            group_thousands(end)
+        )
     } else {
-        format!("{format} · {rows} rows × {columns} cols")
+        format!(
+            "{format} · {} rows × {columns} cols",
+            group_thousands(view.rows.len())
+        )
     };
     if shown < view.rows.len() {
         caption.push_str(&format!(" · {} match the filter", group_thousands(shown)));

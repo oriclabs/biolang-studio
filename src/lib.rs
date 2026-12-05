@@ -1,0 +1,17 @@
+//! Shared modules for `biolang-studio` and the standalone `biolang-view`
+//! file inspector binary.
+
+pub mod app;
+pub mod complete;
+pub mod files;
+pub mod highlight;
+pub mod history;
+pub mod library;
+pub mod pipe_xray;
+pub mod plot_export;
+pub mod select;
+pub mod session;
+pub mod settings;
+pub mod table;
+pub mod table_stats;
+pub mod viewer;

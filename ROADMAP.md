@@ -18,8 +18,10 @@ modes.
   unsaved copies), Help (searchable builtin reference). The Rosalind packs are
   not embedded: they are `publish_source = false`.
 - Tabs in the centre: several files open at once (Ctrl+W closes one), and a
-  table viewer for CSV, TSV, BED, GFF/GTF and VCF with "Load into Session"
-  and "Open as Text". The viewer reads the first 100,000 rows.
+  paged table viewer for CSV, TSV, BED, GFF/GTF, VCF, FASTA, FASTQ, SAM, BAM,
+  bigWig, and `.gz`/`.bgz` files (100,000 rows per page with Prev/Next
+  navigation, "Load into Session", and "Open as Text"), plus a standalone
+  `biolang-view <file>` binary sharing the same viewer and Column Stats drawer.
 - Viewers for FASTA (id, length, GC%), FASTQ (length, mean quality), SAM, BAM,
   bigWig, `.gz`/`.bgz` compressed text formats, and images (SVG, PNG, JPEG, GIF,
   WebP, BMP).
@@ -39,7 +41,8 @@ modes.
   inspector evaluates it, which shows a table in the results panel.
 - Plots: tables and plots stay in the results panel across runs (the last
   40; View > Clear Tables and Plots empties it), a plot opens large in a
-  centre tab, and saves as SVG or PNG.
+  centre tab, copies directly to the clipboard as PNG or SVG, and saves as SVG
+  or PNG with selectable 1× / 2× / 4× export scales.
 - Autocomplete while typing and on Ctrl+Space: session variables first, then
   names in the file, then builtins (with signatures) and keywords. Syntax
   errors are underlined as you type. Both use `bl-language`, the services the
@@ -47,16 +50,12 @@ modes.
 
 ## Next: everyday features
 
-1. Viewers, remaining: paged reading so a table is not limited to its first
-   100,000 rows, and a standalone `biolang-view <file>` binary over `src/viewer.rs`.
-2. Plots: copy to the clipboard, and a chosen size for PNG export (it is
-   twice the plot's own size today).
-4. Editor intelligence, remaining: completions after a dot (fields and
+1. Editor intelligence, remaining: completions after a dot (fields and
    columns), hover documentation, go to definition, and warnings beyond syntax
    errors. These need `bl-lsp`'s analysis, which is a binary today and would
    have to expose a library.
-5. Projects: a folder remembers its open files, layout, and history.
-6. Downloadable packs: an index hosted on lang.bio, a local cache folder, and
+2. Projects: a folder remembers its open files, layout, and history.
+3. Downloadable packs: an index hosted on lang.bio, a local cache folder, and
    an Available / Installed list in the Examples tab, with the same fetch in
    the CLI. The small built-in examples stay so the tab works offline. This is
    for content that cannot or should not be embedded (the Rosalind packs are

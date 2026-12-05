@@ -105,7 +105,9 @@ fn is_gzipped(path: &Path) -> bool {
 
 pub struct Loaded {
     pub view: TableView,
-    /// The file has more rows than were read.
+    /// 0-based index of the first row in `view.rows` within the file.
+    pub offset: usize,
+    /// The file has more rows after `offset + view.rows.len()`.
     pub truncated: bool,
 }
 
@@ -142,11 +144,22 @@ const BAM_COLUMNS: [&str; 11] = [
 
 const BIGWIG_COLUMNS: [&str; 4] = ["chrom", "start", "end", "value"];
 
-/// Read up to [`MAX_ROWS`] rows of `path`.
+/// Read the first page (up to [`MAX_ROWS`] rows) of `path`.
 pub fn load(path: &Path, format: Format) -> Result<Loaded, String> {
+    load_page(path, format, 0, MAX_ROWS)
+}
+
+/// Read up to `limit` rows of `path` starting at 0-based row `offset`.
+pub fn load_page(
+    path: &Path,
+    format: Format,
+    offset: usize,
+    limit: usize,
+) -> Result<Loaded, String> {
+    let limit = limit.max(1);
     match format {
-        Format::Bam => return load_bam(path),
-        Format::BigWig => return load_bigwig(path),
+        Format::Bam => return load_bam(path, offset, limit),
+        Format::BigWig => return load_bigwig(path, offset, limit),
         _ => {}
     }
 
@@ -157,14 +170,14 @@ pub fn load(path: &Path, format: Format) -> Result<Loaded, String> {
         Box::new(BufReader::new(file))
     };
     match format {
-        Format::Csv => load_csv(reader),
-        Format::Tsv => load_lines(reader, Header::FirstLine, LineMode::Tsv),
-        Format::Bed => load_lines(reader, Header::Fixed(&BED_COLUMNS), LineMode::Bed),
-        Format::Gff => load_lines(reader, Header::Fixed(&GFF_COLUMNS), LineMode::Gff),
-        Format::Vcf => load_lines(reader, Header::VcfLine, LineMode::Vcf),
-        Format::Fasta => load_fasta(reader),
-        Format::Fastq => load_fastq(reader),
-        Format::Sam => load_sam(reader),
+        Format::Csv => load_csv(reader, offset, limit),
+        Format::Tsv => load_lines(reader, Header::FirstLine, LineMode::Tsv, offset, limit),
+        Format::Bed => load_lines(reader, Header::Fixed(&BED_COLUMNS), LineMode::Bed, offset, limit),
+        Format::Gff => load_lines(reader, Header::Fixed(&GFF_COLUMNS), LineMode::Gff, offset, limit),
+        Format::Vcf => load_lines(reader, Header::VcfLine, LineMode::Vcf, offset, limit),
+        Format::Fasta => load_fasta(reader, offset, limit),
+        Format::Fastq => load_fastq(reader, offset, limit),
+        Format::Sam => load_sam(reader, offset, limit),
         Format::Bam | Format::BigWig => unreachable!(),
     }
 }
@@ -186,7 +199,7 @@ enum Header {
     VcfLine,
 }
 
-fn load_csv(reader: impl std::io::Read) -> Result<Loaded, String> {
+fn load_csv(reader: impl std::io::Read, offset: usize, limit: usize) -> Result<Loaded, String> {
     let mut csv = csv::ReaderBuilder::new()
         .flexible(true)
         .from_reader(reader);
@@ -198,21 +211,28 @@ fn load_csv(reader: impl std::io::Read) -> Result<Loaded, String> {
         .collect();
     let mut rows = Vec::new();
     let mut truncated = false;
+    let mut seen = 0usize;
     for record in csv.records() {
         let record = record.map_err(|error| format!("Cannot read a row: {error}"))?;
-        if rows.len() == MAX_ROWS {
+        if seen < offset {
+            seen += 1;
+            continue;
+        }
+        if rows.len() == limit {
             truncated = true;
             break;
         }
         rows.push(record.iter().map(str::to_string).collect());
     }
-    Ok(finish(columns, rows, truncated))
+    Ok(finish(columns, rows, offset, truncated))
 }
 
 fn load_lines(
     reader: impl BufRead,
     header: Header,
     mode: LineMode,
+    offset: usize,
+    limit: usize,
 ) -> Result<Loaded, String> {
     let mut columns: Option<Vec<String>> = match &header {
         Header::Fixed(names) => Some(names.iter().map(|name| name.to_string()).collect()),
@@ -220,6 +240,7 @@ fn load_lines(
     };
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut truncated = false;
+    let mut seen = 0usize;
 
     for line in reader.lines() {
         let line = line.map_err(|error| format!("Cannot read the file as text: {error}"))?;
@@ -259,47 +280,61 @@ fn load_lines(
             columns = Some(names.split('\t').map(str::to_string).collect());
             continue;
         }
-        if rows.len() == MAX_ROWS {
+        if seen < offset {
+            seen += 1;
+            continue;
+        }
+        if rows.len() == limit {
             truncated = true;
             break;
         }
         rows.push(line.split('\t').map(str::to_string).collect());
     }
 
-    Ok(finish(columns.unwrap_or_default(), rows, truncated))
+    Ok(finish(columns.unwrap_or_default(), rows, offset, truncated))
 }
 
-fn load_bam(path: &Path) -> Result<Loaded, String> {
+fn load_bam(path: &Path, offset: usize, limit: usize) -> Result<Loaded, String> {
     let path_str = path.to_string_lossy();
     let value = bl_bio::io::read_bam_stream(&path_str)
         .map_err(|error| format!("Cannot read BAM file: {error}"))?;
     let Value::Stream(stream) = value else {
         return Err("BAM reader did not return a stream".to_string());
     };
-    Ok(load_record_stream(stream, &BAM_COLUMNS))
+    Ok(load_record_stream(stream, &BAM_COLUMNS, offset, limit))
 }
 
-fn load_bigwig(path: &Path) -> Result<Loaded, String> {
+fn load_bigwig(path: &Path, offset: usize, limit: usize) -> Result<Loaded, String> {
     let path_str = path.to_string_lossy();
     let value = bl_bio::bigwig::bigwig_stream(&path_str, None)
         .map_err(|error| format!("Cannot read bigWig file: {error}"))?;
     let Value::Stream(stream) = value else {
         return Err("bigWig reader did not return a stream".to_string());
     };
-    Ok(load_record_stream(stream, &BIGWIG_COLUMNS))
+    Ok(load_record_stream(stream, &BIGWIG_COLUMNS, offset, limit))
 }
 
-fn load_record_stream(stream: bl_core::value::StreamValue, columns: &[&str]) -> Loaded {
+fn load_record_stream(
+    stream: bl_core::value::StreamValue,
+    columns: &[&str],
+    offset: usize,
+    limit: usize,
+) -> Loaded {
     let mut rows = Vec::new();
     let mut truncated = false;
+    let mut seen = 0usize;
     while let Some(value) = stream.next() {
-        if rows.len() == MAX_ROWS {
-            truncated = true;
-            break;
-        }
         let Value::Record(record) = value else {
             continue;
         };
+        if seen < offset {
+            seen += 1;
+            continue;
+        }
+        if rows.len() == limit {
+            truncated = true;
+            break;
+        }
         let row = columns
             .iter()
             .map(|&name| match record.get(name) {
@@ -313,6 +348,7 @@ fn load_record_stream(stream: bl_core::value::StreamValue, columns: &[&str]) -> 
     finish(
         columns.iter().map(|name| name.to_string()).collect(),
         rows,
+        offset,
         truncated,
     )
 }
@@ -387,33 +423,40 @@ fn preview(mut shown: String, length: usize) -> String {
     shown
 }
 
-fn load_fasta(reader: impl BufRead) -> Result<Loaded, String> {
+fn load_fasta(reader: impl BufRead, offset: usize, limit: usize) -> Result<Loaded, String> {
     let mut rows = Vec::new();
     let mut current: Option<FastaRecord> = None;
     let mut truncated = false;
     let mut bytes = 0;
+    let mut seen = 0usize;
 
     for line in reader.lines() {
         let line = line.map_err(|error| format!("Cannot read the file as text: {error}"))?;
-        bytes += line.len() + 1;
-        if bytes > MAX_FASTA_BYTES {
-            // The record in progress is incomplete, and a wrong length is
-            // worse than a missing row.
-            current = None;
-            truncated = true;
-            break;
-        }
+        let line_len = line.len() + 1;
         let line = line.trim_end();
         if let Some(header) = line.strip_prefix('>') {
             if let Some(record) = current.take() {
                 rows.push(record.into_row());
             }
-            if rows.len() == MAX_ROWS {
+            if seen < offset {
+                seen += 1;
+                continue;
+            }
+            if rows.len() == limit {
                 truncated = true;
                 break;
             }
+            bytes += line_len;
             current = Some(FastaRecord::new(header));
         } else if let Some(record) = &mut current {
+            bytes += line_len;
+            if bytes > MAX_FASTA_BYTES {
+                // The record in progress is incomplete, and a wrong length is
+                // worse than a missing row.
+                current = None;
+                truncated = true;
+                break;
+            }
             record.add(line);
         }
     }
@@ -427,13 +470,15 @@ fn load_fasta(reader: impl BufRead) -> Result<Loaded, String> {
     Ok(finish(
         columns.iter().map(|name| name.to_string()).collect(),
         rows,
+        offset,
         truncated,
     ))
 }
 
-fn load_fastq(reader: impl BufRead) -> Result<Loaded, String> {
+fn load_fastq(reader: impl BufRead, offset: usize, limit: usize) -> Result<Loaded, String> {
     let mut rows = Vec::new();
     let mut truncated = false;
+    let mut seen = 0usize;
     let mut lines = reader.lines();
     let mut next = || -> Result<Option<String>, String> {
         lines
@@ -450,16 +495,20 @@ fn load_fastq(reader: impl BufRead) -> Result<Loaded, String> {
         let Some(header) = header.strip_prefix('@') else {
             return Err(format!(
                 "Record {} does not start with '@'; this is not four-line FASTQ",
-                rows.len() + 1
+                seen + rows.len() + 1
             ));
         };
-        if rows.len() == MAX_ROWS {
-            truncated = true;
-            break;
-        }
         let sequence = next()?.unwrap_or_default();
         let _separator = next()?;
         let quality = next()?.unwrap_or_default();
+        if seen < offset {
+            seen += 1;
+            continue;
+        }
+        if rows.len() == limit {
+            truncated = true;
+            break;
+        }
         let (sequence, quality) = (sequence.trim_end(), quality.trim_end());
         // Phred+33, which is what every current instrument writes.
         let mean_quality = if quality.is_empty() {
@@ -480,6 +529,7 @@ fn load_fastq(reader: impl BufRead) -> Result<Loaded, String> {
     Ok(finish(
         columns.iter().map(|name| name.to_string()).collect(),
         rows,
+        offset,
         truncated,
     ))
 }
@@ -489,16 +539,21 @@ const SAM_COLUMNS: [&str; 12] = [
     "tags",
 ];
 
-fn load_sam(reader: impl BufRead) -> Result<Loaded, String> {
+fn load_sam(reader: impl BufRead, offset: usize, limit: usize) -> Result<Loaded, String> {
     let mut rows = Vec::new();
     let mut truncated = false;
+    let mut seen = 0usize;
     for line in reader.lines() {
         let line = line.map_err(|error| format!("Cannot read the file as text: {error}"))?;
         let line = line.trim_end();
         if line.is_empty() || line.starts_with('@') {
             continue;
         }
-        if rows.len() == MAX_ROWS {
+        if seen < offset {
+            seen += 1;
+            continue;
+        }
+        if rows.len() == limit {
             truncated = true;
             break;
         }
@@ -512,11 +567,17 @@ fn load_sam(reader: impl BufRead) -> Result<Loaded, String> {
     Ok(finish(
         SAM_COLUMNS.iter().map(|name| name.to_string()).collect(),
         rows,
+        offset,
         truncated,
     ))
 }
 
-fn finish(mut columns: Vec<String>, mut rows: Vec<Vec<String>>, truncated: bool) -> Loaded {
+fn finish(
+    mut columns: Vec<String>,
+    mut rows: Vec<Vec<String>>,
+    offset: usize,
+    truncated: bool,
+) -> Loaded {
     // A fixed-column format names more columns than most files use (BED has
     // twelve, most files three to six), and a ragged file can have rows wider
     // than its header. Fit the columns to the data either way.
@@ -541,6 +602,7 @@ fn finish(mut columns: Vec<String>, mut rows: Vec<Vec<String>>, truncated: bool)
             rows,
             total_rows,
         },
+        offset,
         truncated,
     }
 }
@@ -635,9 +697,12 @@ mod tests {
 
     #[test]
     fn csv_keeps_quoted_commas_and_infers_types() {
-        let loaded =
-            load_csv(Cursor::new("gene,note,length,score\nTP53,\"a, b\",19149,0.5\nEGFR,,188307,NA\n"))
-                .unwrap();
+        let loaded = load_csv(
+            Cursor::new("gene,note,length,score\nTP53,\"a, b\",19149,0.5\nEGFR,,188307,NA\n"),
+            0,
+            MAX_ROWS,
+        )
+        .unwrap();
         assert_eq!(loaded.view.columns, ["gene", "note", "length", "score"]);
         assert_eq!(loaded.view.types, ["str", "str", "int", "dbl"]);
         assert_eq!(loaded.view.rows[0][1], "a, b");
@@ -647,8 +712,14 @@ mod tests {
     #[test]
     fn bed_has_no_header_and_only_the_columns_it_uses() {
         let text = "track name=peaks\nbrowser position chr1:1-100\nchr1\t10\t20\tp1\n# note\ntrack1\t30\t40\tp2\n";
-        let loaded = load_lines(Cursor::new(text), Header::Fixed(&BED_COLUMNS), LineMode::Bed)
-            .unwrap();
+        let loaded = load_lines(
+            Cursor::new(text),
+            Header::Fixed(&BED_COLUMNS),
+            LineMode::Bed,
+            0,
+            MAX_ROWS,
+        )
+        .unwrap();
         assert_eq!(loaded.view.columns, ["chrom", "start", "end", "name"]);
         assert_eq!(loaded.view.types, ["str", "int", "int", "str"]);
         // A contig named `track1` is data, not a UCSC track header.
@@ -659,8 +730,14 @@ mod tests {
     #[test]
     fn gff_stops_at_embedded_fasta() {
         let text = "##gff-version 3\nchr1\t.\tgene\t1\t100\t.\t+\t.\tID=g1\n##FASTA\n>chr1\nACGTACGT\n";
-        let loaded = load_lines(Cursor::new(text), Header::Fixed(&GFF_COLUMNS), LineMode::Gff)
-            .unwrap();
+        let loaded = load_lines(
+            Cursor::new(text),
+            Header::Fixed(&GFF_COLUMNS),
+            LineMode::Gff,
+            0,
+            MAX_ROWS,
+        )
+        .unwrap();
         assert_eq!(loaded.view.rows.len(), 1);
         assert_eq!(loaded.view.rows[0][0], "chr1");
         assert_eq!(loaded.view.rows[0][2], "gene");
@@ -669,7 +746,8 @@ mod tests {
     #[test]
     fn vcf_takes_its_columns_from_the_chrom_line() {
         let text = "##fileformat=VCFv4.2\n##source=x\n#CHROM\tPOS\tID\tREF\tALT\nchr1\t100\t.\tA\tG\n";
-        let loaded = load_lines(Cursor::new(text), Header::VcfLine, LineMode::Vcf).unwrap();
+        let loaded =
+            load_lines(Cursor::new(text), Header::VcfLine, LineMode::Vcf, 0, MAX_ROWS).unwrap();
         assert_eq!(loaded.view.columns, ["CHROM", "POS", "ID", "REF", "ALT"]);
         assert_eq!(loaded.view.rows, [["chr1", "100", ".", "A", "G"]]);
         // "." is VCF's missing value and does not make ID a number or POS a string.
@@ -681,7 +759,7 @@ mod tests {
     fn fasta_summarises_records_without_keeping_sequences() {
         let long = "ACGT".repeat(40);
         let text = format!(">chr1 test contig\nGGCC\nAATT\n>prot\nMKVLE\n>long\n{long}\n");
-        let loaded = load_fasta(Cursor::new(text)).unwrap();
+        let loaded = load_fasta(Cursor::new(text), 0, MAX_ROWS).unwrap();
         assert_eq!(
             loaded.view.columns,
             ["id", "description", "length", "gc_percent", "sequence"]
@@ -696,17 +774,19 @@ mod tests {
 
     #[test]
     fn fastq_reports_length_and_mean_quality() {
-        let loaded = load_fastq(Cursor::new("@r1 lane=1\nACGT\n+\nII5I\n@r2\nAC\n+\n!!\n")).unwrap();
+        let loaded =
+            load_fastq(Cursor::new("@r1 lane=1\nACGT\n+\nII5I\n@r2\nAC\n+\n!!\n"), 0, MAX_ROWS)
+                .unwrap();
         assert_eq!(loaded.view.columns, ["id", "length", "mean_quality", "sequence"]);
         assert_eq!(loaded.view.rows[0], ["r1", "4", "35.0", "ACGT"]);
         assert_eq!(loaded.view.rows[1], ["r2", "2", "0.0", "AC"]);
-        assert!(load_fastq(Cursor::new(">not fastq\nACGT\n")).is_err());
+        assert!(load_fastq(Cursor::new(">not fastq\nACGT\n"), 0, MAX_ROWS).is_err());
     }
 
     #[test]
     fn sam_skips_the_header_and_gathers_optional_fields() {
         let text = "@HD\tVN:1.6\nr1\t99\tchr1\t100\t60\t4M\t=\t200\t104\tACGT\tIIII\tRG:Z:s1\tNM:i:0\n";
-        let loaded = load_sam(Cursor::new(text)).unwrap();
+        let loaded = load_sam(Cursor::new(text), 0, MAX_ROWS).unwrap();
         assert_eq!(loaded.view.columns.len(), 12);
         assert_eq!(loaded.view.rows.len(), 1);
         assert_eq!(loaded.view.rows[0][3], "100");
@@ -716,8 +796,14 @@ mod tests {
 
     #[test]
     fn ragged_rows_are_padded_rather_than_dropped() {
-        let loaded = load_lines(Cursor::new("a\tb\n1\n2\t3\t4\n"), Header::FirstLine, LineMode::Tsv)
-            .unwrap();
+        let loaded = load_lines(
+            Cursor::new("a\tb\n1\n2\t3\t4\n"),
+            Header::FirstLine,
+            LineMode::Tsv,
+            0,
+            MAX_ROWS,
+        )
+        .unwrap();
         assert_eq!(loaded.view.columns, ["a", "b", "column_3"]);
         assert_eq!(loaded.view.rows, [["1", "", ""], ["2", "3", "4"]]);
     }
@@ -729,9 +815,42 @@ mod tests {
             text.push_str(&index.to_string());
             text.push('\n');
         }
-        let loaded = load_lines(Cursor::new(text), Header::FirstLine, LineMode::Tsv).unwrap();
+        let loaded =
+            load_lines(Cursor::new(text), Header::FirstLine, LineMode::Tsv, 0, MAX_ROWS).unwrap();
         assert_eq!(loaded.view.rows.len(), MAX_ROWS);
         assert!(loaded.truncated);
+    }
+
+    #[test]
+    fn loads_arbitrary_pages_beyond_the_first_window() {
+        let csv_text = "id,val\nr0,0\nr1,1\nr2,2\nr3,3\nr4,4\n";
+        let p0 = load_csv(Cursor::new(csv_text), 0, 2).unwrap();
+        assert_eq!(p0.offset, 0);
+        assert!(p0.truncated);
+        assert_eq!(p0.view.rows, [["r0", "0"], ["r1", "1"]]);
+
+        let p1 = load_csv(Cursor::new(csv_text), 2, 2).unwrap();
+        assert_eq!(p1.offset, 2);
+        assert!(p1.truncated);
+        assert_eq!(p1.view.rows, [["r2", "2"], ["r3", "3"]]);
+
+        let p2 = load_csv(Cursor::new(csv_text), 4, 2).unwrap();
+        assert_eq!(p2.offset, 4);
+        assert!(!p2.truncated);
+        assert_eq!(p2.view.rows, [["r4", "4"]]);
+
+        let fasta = ">a\nAC\n>b\nGT\n>c\nGG\n";
+        let fp1 = load_fasta(Cursor::new(fasta), 1, 1).unwrap();
+        assert_eq!(fp1.view.rows.len(), 1);
+        assert_eq!(fp1.view.rows[0][0], "b");
+        assert!(fp1.truncated);
+
+        let fastq = "@r1\nAC\n+\nII\n@r2\nGT\n+\nII\n@r3\nGG\n+\nII\n";
+        let qp1 = load_fastq(Cursor::new(fastq), 1, 2).unwrap();
+        assert_eq!(qp1.view.rows.len(), 2);
+        assert_eq!(qp1.view.rows[0][0], "r2");
+        assert_eq!(qp1.view.rows[1][0], "r3");
+        assert!(!qp1.truncated);
     }
 
     #[test]

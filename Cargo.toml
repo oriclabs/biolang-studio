@@ -8,9 +8,17 @@ repository = "https://github.com/oriclabs/biolang-studio"
 homepage = "https://biolang.dev"
 publish = false
 
+[lib]
+name = "biolang_studio"
+path = "src/lib.rs"
+
 [[bin]]
 name = "biolang-studio"
 path = "src/main.rs"
+
+[[bin]]
+name = "biolang-view"
+path = "src/bin/biolang_view.rs"
 
 [dependencies]
 bl-bio = { git = "https://github.com/oriclabs/biolang" }
