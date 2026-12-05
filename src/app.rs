@@ -1,0 +1,2881 @@
+//! The studio window: sidebar, document tabs, console and REPL, inspector,
+//! results.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use futures::StreamExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{
+    CompletionProvider, Rope, Copy, Cut, Editor, EditorState, Input, InputEvent, InputState, Paste, Position, Redo, Search,
+    SelectAll, Undo,
+};
+use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
+use gpui_kit::component::menu::AppMenuBar;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
+use gpui_kit::component::{
+    h_flex, h_resizable, resizable_panel, v_flex, v_resizable, ActiveTheme as _,
+    Sizable as _, Theme, ThemeMode,
+};
+use gpui_kit::{
+    div, img, prelude::FluentBuilder as _, px, App, AppContext as _, Context, Entity, FocusHandle,
+    Image, ImageFormat, InteractiveElement as _, IntoElement, Menu, MenuItem, ObjectFit,
+    ParentElement as _,
+    PathPromptOptions, PromptLevel, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Subscription, Task, Window,
+};
+
+use crate::files::{self, Entry};
+use crate::session::{group_thousands, Command, Event, ResultView, Session, Variable};
+use crate::table::{Direction, TableView};
+use crate::viewer;
+
+gpui_kit::actions!(
+    studio,
+    [
+        RunScript,
+        RunSelection,
+        StopRun,
+        CopyConsole,
+        SaveFile,
+        OpenFile,
+        OpenFolder,
+        NewFile,
+        CloseTab,
+        FormatDocument,
+        ClearConsole,
+        ClearResults,
+        TogglePipeTrace,
+        HistoryPrevious,
+        HistoryNext,
+        ThemeLight,
+        ThemeDark,
+        ThemeSystem,
+        Quit
+    ]
+);
+
+/// The application menus. On Windows and Linux they are drawn by the window's
+/// own menu bar; macOS puts the same list in the system menu bar.
+pub fn menus() -> Vec<Menu> {
+    let menu = |name: &'static str, items: Vec<MenuItem>| Menu {
+        name: name.into(),
+        items,
+        disabled: false,
+    };
+    vec![
+        menu(
+            "File",
+            vec![
+                MenuItem::action("New File", NewFile),
+                MenuItem::action("Open File…", OpenFile),
+                MenuItem::action("Open Folder…", OpenFolder),
+                MenuItem::separator(),
+                MenuItem::action("Save", SaveFile),
+                MenuItem::action("Close Tab", CloseTab),
+                MenuItem::separator(),
+                MenuItem::action("Exit", Quit),
+            ],
+        ),
+        menu(
+            "Edit",
+            vec![
+                MenuItem::action("Undo", Undo),
+                MenuItem::action("Redo", Redo),
+                MenuItem::separator(),
+                MenuItem::action("Cut", Cut),
+                MenuItem::action("Copy", Copy),
+                MenuItem::action("Paste", Paste),
+                MenuItem::action("Select All", SelectAll),
+                MenuItem::separator(),
+                MenuItem::action("Find", Search),
+                MenuItem::action("Format Document", FormatDocument),
+            ],
+        ),
+        menu(
+            "Run",
+            vec![
+                MenuItem::action("Run Script", RunScript),
+                MenuItem::action("Run Line or Selection", RunSelection),
+                MenuItem::action("Stop", StopRun),
+                MenuItem::separator(),
+                MenuItem::action("Toggle Pipe X-Ray", TogglePipeTrace),
+                MenuItem::separator(),
+                MenuItem::action("Copy Console Output", CopyConsole),
+                MenuItem::action("Clear Console", ClearConsole),
+            ],
+        ),
+        menu(
+            "View",
+            vec![
+                MenuItem::action("Light Theme", ThemeLight),
+                MenuItem::action("Dark Theme", ThemeDark),
+                MenuItem::action("Match System Theme", ThemeSystem),
+                MenuItem::separator(),
+                MenuItem::action("Clear Tables and Plots", ClearResults),
+            ],
+        ),
+    ]
+}
+
+/// Tables and plots kept in the results panel. They stay across runs, as a
+/// plot history; the oldest go first.
+const MAX_RESULTS: usize = 40;
+
+/// Console lines kept. Older output scrolls away, as in a terminal.
+const MAX_CONSOLE_LINES: usize = 5_000;
+
+pub const STARTER: &str = "# BioLang Studio\n# F5 runs this script. Ctrl+Enter runs the statement under the cursor\n# (or the selection) and moves on, so you can step through it.\n# The session keeps its variables, so the REPL below can carry on.\n\nlet seq = dna\"ATGCGATCGATCGTAGCTAGCTAGCATCG\"\nprintln(f\"GC content: {gc_content(seq)}\")\n\nlet genes = table([\n  {gene: \"TP53\", chrom: \"chr17\", length: 19149},\n  {gene: \"BRCA1\", chrom: \"chr17\", length: 81189},\n  {gene: \"EGFR\", chrom: \"chr7\", length: 188307},\n])\n\ngenes |> filter(|row| row.length > 50000)\n";
+
+pub struct Studio {
+    focus: FocusHandle,
+    menu_bar: Entity<AppMenuBar>,
+    repl: Entity<InputState>,
+    session: Session,
+
+    sidebar: SidebarTab,
+    help_search: Entity<InputState>,
+    /// The builtin whose details are shown under the help list, by name.
+    help_selected: Option<String>,
+    workspace: Option<PathBuf>,
+    expanded: HashSet<PathBuf>,
+    entries: Vec<Entry>,
+
+    /// The tabs in the centre, and which one is showing.
+    docs: Vec<Doc>,
+    active: usize,
+    next_doc: usize,
+
+    console: Vec<ConsoleLine>,
+    /// Output that has not reached a newline yet.
+    console_partial: String,
+    console_scroll: ScrollHandle,
+    /// Lines dropped from the front of the console so far, so a line keeps
+    /// the same identity as older ones scroll away.
+    console_dropped: u64,
+    /// One selection across every console line, so a drag can span lines.
+    console_selection: gpui_kit::base::TextSelectionHandle,
+    history: crate::history::History,
+
+    variables: Vec<Variable>,
+    /// The same variables as (name, description), shared with the editors'
+    /// completion provider.
+    known_variables: std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>,
+    inspector: InspectorTab,
+    /// Collect per-stage `|>` metrics on each run.
+    trace_pipes: bool,
+    /// Pipe stages from the most recent traced run.
+    pipe_stages: Vec<crate::pipe_xray::StageView>,
+    /// Whether the active run came from a full script (replacing prior Pipe X-Ray
+    /// stages even if the script had no pipes).
+    last_run_was_script: bool,
+    results: Vec<Shown>,
+    /// Results received but not yet given UI state, which needs a window.
+    pending: Vec<ResultView>,
+    selected_result: usize,
+
+    running: bool,
+    status: SharedString,
+    /// Give the editor focus on the next frame. Key bindings dispatch from the
+    /// focused element, so something must hold focus from the first frame, and
+    /// a focus request made before an element has been laid out does not stick.
+    focus_editor: bool,
+
+    _pump: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone)]
+struct ConsoleLine {
+    text: SharedString,
+    kind: LineKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LineKind {
+    Output,
+    Input,
+    Warning,
+    Error,
+    Note,
+}
+
+/// The tabs of the left pane.
+#[derive(Clone, Copy, PartialEq)]
+enum SidebarTab {
+    Files,
+    Examples,
+    Help,
+}
+
+/// The tabs of the top-right inspector pane.
+#[derive(Clone, Copy, PartialEq)]
+enum InspectorTab {
+    Variables,
+    PipeXRay,
+}
+
+impl SidebarTab {
+    /// In display order; a tab's position here is its index in the tab bar.
+    const ALL: [Self; 3] = [Self::Files, Self::Examples, Self::Help];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Files => "Files",
+            Self::Examples => "Examples",
+            Self::Help => "Help",
+        }
+    }
+
+    /// The word this tab is saved under.
+    fn word(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Examples => "examples",
+            Self::Help => "help",
+        }
+    }
+
+    fn from_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.word() == word)
+    }
+}
+
+/// One tab in the centre: a script being edited or a file being viewed.
+struct Doc {
+    /// Stable for the life of the tab; positions change as tabs close.
+    id: usize,
+    path: Option<PathBuf>,
+    /// What the tab is called while it has no path.
+    name: String,
+    kind: DocKind,
+}
+
+enum DocKind {
+    Script {
+        editor: Entity<EditorState>,
+        dirty: bool,
+        _changes: Subscription,
+    },
+    Table {
+        /// File format when opened from disk; `None` for a session result
+        /// table popped into its own centre tab.
+        format: Option<viewer::Format>,
+        pane: TablePane,
+        /// The file has more rows than the viewer read.
+        truncated: bool,
+    },
+    Image(Arc<Image>),
+}
+
+impl Doc {
+    fn title(&self) -> String {
+        match &self.path {
+            Some(path) => file_name(path),
+            None => self.name.clone(),
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        matches!(self.kind, DocKind::Script { dirty: true, .. })
+    }
+
+    fn editor(&self) -> Option<&Entity<EditorState>> {
+        match &self.kind {
+            DocKind::Script { editor, .. } => Some(editor),
+            DocKind::Table { .. } | DocKind::Image(_) => None,
+        }
+    }
+}
+
+/// A result with the UI state built for it.
+enum Shown {
+    Table(TablePane),
+    Plot {
+        image: Arc<Image>,
+        /// The source, kept for export.
+        svg: Arc<str>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum PlotFile {
+    Svg,
+    Png,
+}
+
+/// A table on screen: the grid and the filter box above it.
+struct TablePane {
+    view: Arc<TableView>,
+    state: Entity<TableState<Grid>>,
+    filter: Entity<InputState>,
+    _changes: Subscription,
+}
+
+impl Studio {
+    pub fn new(
+        targets: Vec<PathBuf>,
+        run: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let repl = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Evaluate BioLang in this session, then Enter")
+        });
+
+        let help_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search builtins"));
+
+        let (session, mut events) = Session::start();
+        // Events are taken in batches so a script that prints in a tight loop
+        // costs one repaint per batch rather than one per line.
+        let pump = cx.spawn(async move |this, cx| {
+            let mut batches = (&mut events).ready_chunks(512);
+            while let Some(batch) = batches.next().await {
+                let alive = this.update(cx, |this, cx| {
+                    for event in batch {
+                        this.on_event(event, cx);
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let subscriptions = vec![
+            // Typing in the help search changes which builtins are listed.
+            cx.subscribe_in(&help_search, window, |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&repl, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.run_repl(window, cx);
+                }
+            }),
+        ];
+
+        let mut studio = Self {
+            focus: cx.focus_handle(),
+            menu_bar: AppMenuBar::new(cx),
+            repl,
+            session,
+            sidebar: crate::settings::load_sidebar()
+                .and_then(|word| SidebarTab::from_word(&word))
+                .unwrap_or(SidebarTab::Files),
+            help_search,
+            help_selected: None,
+            workspace: None,
+            expanded: HashSet::new(),
+            entries: Vec::new(),
+            docs: Vec::new(),
+            active: 0,
+            next_doc: 0,
+            console: Vec::new(),
+            console_partial: String::new(),
+            console_scroll: ScrollHandle::new(),
+            console_dropped: 0,
+            console_selection: gpui_kit::base::TextSelectionHandle::new("", cx),
+            history: crate::history::History::load(),
+            variables: Vec::new(),
+            known_variables: Default::default(),
+            inspector: InspectorTab::Variables,
+            trace_pipes: true,
+            pipe_stages: Vec::new(),
+            last_run_was_script: false,
+            results: Vec::new(),
+            pending: Vec::new(),
+            selected_result: 0,
+            running: false,
+            focus_editor: true,
+            status: "Ready".into(),
+            _pump: pump,
+            _subscriptions: subscriptions,
+        };
+
+        // Closing the window with unsaved changes asks first. The close is
+        // refused here and carried out once every changed tab is settled.
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(this) = weak.upgrade() else {
+                return true;
+            };
+            if !this.read(cx).docs.iter().any(Doc::is_dirty) {
+                return true;
+            }
+            this.update(cx, |this, cx| this.close_window(window, cx));
+            false
+        });
+
+        for path in targets {
+            if path.is_dir() {
+                if studio.workspace.is_none() {
+                    studio.set_workspace(path, cx);
+                }
+            } else if path.is_file() {
+                if studio.workspace.is_none() {
+                    if let Some(parent) = path.parent() {
+                        studio.set_workspace(parent.to_path_buf(), cx);
+                    }
+                }
+                studio.open_path(&path, false, window, cx);
+            }
+        }
+        if studio.docs.is_empty() {
+            studio.add_script(None, "untitled", STARTER, window, cx);
+        }
+        if run {
+            studio.run_active(cx);
+        }
+        studio
+    }
+
+    // ---- session ---------------------------------------------------------
+
+    fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::Started => {}
+            Event::Output(text) => self.push_output(&text),
+            Event::Warning(message) => {
+                self.flush_partial();
+                for (index, line) in message.lines().enumerate() {
+                    let text = if index == 0 {
+                        format!("Warning: {line}")
+                    } else {
+                        format!("         {line}")
+                    };
+                    self.push_line(&text, LineKind::Warning);
+                }
+            }
+            Event::Result(view) => {
+                // Building a grid needs a window; results are queued as data
+                // and given their UI state on the next frame that has one.
+                self.pending.push(view);
+            }
+            Event::Finished {
+                error,
+                stopped,
+                elapsed,
+                variables,
+                pipe_stages,
+            } => {
+                self.flush_partial();
+                self.running = false;
+                if self.last_run_was_script || !pipe_stages.is_empty() {
+                    let spotlight = pipe_stages.iter().any(|stage| stage.failed || stage.emptied);
+                    self.pipe_stages = pipe_stages;
+                    if spotlight && self.trace_pipes {
+                        self.inspector = InspectorTab::PipeXRay;
+                    }
+                }
+                *self.known_variables.borrow_mut() = variables
+                    .iter()
+                    .map(|variable| {
+                        (
+                            variable.name.to_string(),
+                            format!("{} {}", variable.kind, variable.summary),
+                        )
+                    })
+                    .collect();
+                self.variables = variables;
+                let seconds = elapsed.as_secs_f64();
+                let took = if seconds < 1.0 {
+                    format!("{:.0} ms", seconds * 1000.0)
+                } else {
+                    format!("{seconds:.2} s")
+                };
+                match error {
+                    Some(message) => {
+                        for line in message.lines() {
+                            self.push_line(line, LineKind::Error);
+                        }
+                        self.status = format!("Failed after {took}").into();
+                    }
+                    None if stopped => {
+                        self.push_line("── stopped", LineKind::Note);
+                        self.status = format!("Stopped after {took}").into();
+                    }
+                    None => self.status = format!("Finished in {took}").into(),
+                }
+            }
+        }
+        let _ = cx;
+    }
+
+    fn run_script(&mut self, _: &RunScript, _: &mut Window, cx: &mut Context<Self>) {
+        self.run_active(cx);
+    }
+
+    /// Run the whole script in the tab that is showing.
+    fn run_active(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let Some(editor) = self.active_editor() else {
+            self.status = "Nothing to run: this tab is not a script".into();
+            cx.notify();
+            return;
+        };
+        let source = editor.read(cx).value().to_string();
+        if source.trim().is_empty() {
+            return;
+        }
+        let name = self.active_doc().map(Doc::title).unwrap_or_default();
+        self.push_line(&format!("── run {name}"), LineKind::Note);
+        self.last_run_was_script = true;
+        self.start(source, self.active_path(), false, 0, cx);
+    }
+
+    /// Run the selection, or with nothing selected the statement under the
+    /// cursor, then move the cursor to the next statement.
+    fn run_selection(&mut self, _: &RunSelection, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let Some(editor) = self.active_editor() else {
+            return;
+        };
+        let (source, selected, cursor) = {
+            let editor = editor.read(cx);
+            (
+                editor.value().to_string(),
+                editor.selected_range(),
+                editor.cursor(),
+            )
+        };
+        let (code, start_offset) = if selected.is_empty() {
+            let step = crate::select::step_at(&source, cursor);
+            let position = position_of(&source, step.next);
+            editor.update(cx, |editor, cx| {
+                editor.set_cursor_position(position, window, cx)
+            });
+            let start = step.run.start;
+            (source.get(step.run).unwrap_or_default().to_string(), start)
+        } else {
+            let start = selected.start;
+            (source.get(selected).unwrap_or_default().to_string(), start)
+        };
+        let code = code.trim_end().to_string();
+        if code.trim().is_empty() {
+            return;
+        }
+        let line_offset = source[..start_offset.min(source.len())]
+            .matches('\n')
+            .count();
+        // Echo it the way a console shows continued input.
+        for (index, line) in code.lines().enumerate() {
+            let prompt = if index == 0 { "bl> " } else { "  + " };
+            self.push_line(&format!("{prompt}{line}"), LineKind::Input);
+        }
+        self.last_run_was_script = false;
+        self.start(code, self.active_path(), true, line_offset, cx);
+    }
+
+    fn toggle_pipe_trace(&mut self, _: &TogglePipeTrace, _: &mut Window, cx: &mut Context<Self>) {
+        self.trace_pipes = !self.trace_pipes;
+        self.status = if self.trace_pipes {
+            "Pipe X-Ray enabled".into()
+        } else {
+            "Pipe X-Ray disabled".into()
+        };
+        cx.notify();
+    }
+
+    fn jump_to_stage(
+        &mut self,
+        file: Option<PathBuf>,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = file {
+            self.open_path(&path, true, window, cx);
+        }
+        if let Some(editor) = self.active_editor() {
+            let position = Position::new(line.saturating_sub(1) as u32, 0);
+            editor.update(cx, |editor, cx| {
+                editor.set_cursor_position(position, window, cx);
+                editor.focus(window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn stop_run(&mut self, _: &StopRun, _: &mut Window, cx: &mut Context<Self>) {
+        if self.running {
+            self.session.stop();
+            self.status = "Stopping…".into();
+            cx.notify();
+        }
+    }
+
+    fn run_repl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let source = self.repl.read(cx).value().to_string();
+        if source.trim().is_empty() {
+            return;
+        }
+        self.repl
+            .update(cx, |repl, cx| repl.set_value("", window, cx));
+        self.history.push(&source);
+        self.history.save();
+        self.push_line(&format!("bl> {source}"), LineKind::Input);
+        self.last_run_was_script = false;
+        self.start(source, None, true, 0, cx);
+    }
+
+    fn history_previous(&mut self, _: &HistoryPrevious, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.repl.read(cx).value().to_string();
+        if let Some(entry) = self.history.previous(&current).map(str::to_string) {
+            self.repl
+                .update(cx, |repl, cx| repl.set_value(entry, window, cx));
+        }
+    }
+
+    fn history_next(&mut self, _: &HistoryNext, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.history.next().map(str::to_string) {
+            self.repl
+                .update(cx, |repl, cx| repl.set_value(entry, window, cx));
+        }
+    }
+
+    fn start(
+        &mut self,
+        source: String,
+        file: Option<PathBuf>,
+        echo_value: bool,
+        line_offset: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.running = true;
+        self.status = "Running…".into();
+        self.session.send(Command::Run {
+            source,
+            file,
+            echo_value,
+            trace: self.trace_pipes,
+            line_offset,
+        });
+        cx.notify();
+    }
+
+    // ---- console ---------------------------------------------------------
+
+    fn push_output(&mut self, text: &str) {
+        self.console_partial.push_str(text);
+        while let Some(newline) = self.console_partial.find('\n') {
+            let line: String = self.console_partial.drain(..=newline).collect();
+            self.push_line(line.trim_end_matches(['\n', '\r']), LineKind::Output);
+        }
+    }
+
+    fn flush_partial(&mut self) {
+        if !self.console_partial.is_empty() {
+            let line = std::mem::take(&mut self.console_partial);
+            self.push_line(&line, LineKind::Output);
+        }
+    }
+
+    fn push_line(&mut self, text: &str, kind: LineKind) {
+        // An empty div has no height, so a blank line would vanish.
+        let text = if text.is_empty() { " " } else { text };
+        self.console.push(ConsoleLine {
+            text: SharedString::from(text.to_string()),
+            kind,
+        });
+        if self.console.len() > MAX_CONSOLE_LINES {
+            let excess = self.console.len() - MAX_CONSOLE_LINES;
+            self.console.drain(..excess);
+            self.console_dropped += excess as u64;
+        }
+        self.console_scroll.scroll_to_bottom();
+    }
+
+    // ---- files -----------------------------------------------------------
+
+    fn set_workspace(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        // Scripts name their data relative to the project, so the project is
+        // the working directory of the session.
+        if let Err(error) = std::env::set_current_dir(&root) {
+            self.push_line(
+                &format!("Cannot use {} as the working directory: {error}", root.display()),
+                LineKind::Error,
+            );
+        }
+        self.expanded.clear();
+        self.entries = files::list(&root, &self.expanded);
+        self.workspace = Some(root);
+        cx.notify();
+    }
+
+    fn refresh_entries(&mut self) {
+        if let Some(root) = &self.workspace {
+            self.entries = files::list(root, &self.expanded);
+        }
+    }
+
+    fn click_entry(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        if entry.is_dir {
+            if !self.expanded.remove(&entry.path) {
+                self.expanded.insert(entry.path.clone());
+            }
+            self.refresh_entries();
+            cx.notify();
+        } else {
+            self.open_path(&entry.path, false, window, cx);
+        }
+    }
+
+    // ---- documents -------------------------------------------------------
+
+    fn active_doc(&self) -> Option<&Doc> {
+        self.docs.get(self.active)
+    }
+
+    fn active_editor(&self) -> Option<Entity<EditorState>> {
+        self.active_doc()?.editor().cloned()
+    }
+
+    fn active_path(&self) -> Option<PathBuf> {
+        self.active_doc()?.path.clone()
+    }
+
+    fn doc_index(&self, id: usize) -> Option<usize> {
+        self.docs.iter().position(|doc| doc.id == id)
+    }
+
+    fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.active = index;
+        self.focus_editor = true;
+        cx.notify();
+    }
+
+    fn push_doc(&mut self, path: Option<PathBuf>, name: &str, kind: DocKind) {
+        self.docs.push(Doc {
+            id: self.next_doc,
+            path,
+            name: name.to_string(),
+            kind,
+        });
+        self.next_doc += 1;
+        self.active = self.docs.len() - 1;
+        self.focus_editor = true;
+    }
+
+    /// Open a new script tab holding `text`.
+    fn add_script(
+        &mut self,
+        path: Option<PathBuf>,
+        name: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Only BioLang gets BioLang colouring; a README coloured as code is
+        // worse than one left plain.
+        let is_biolang = path.as_deref().is_none_or(|path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("bl"))
+        });
+        let language = if is_biolang {
+            crate::highlight::LANGUAGE
+        } else {
+            "text"
+        };
+        let editor = cx.new(|cx| {
+            let mut editor = EditorState::new(window, cx)
+                .language(language)
+                .default_value(text.to_string());
+            editor.set_highlighter_factory(
+                std::rc::Rc::new(|language: &str| {
+                    (language == crate::highlight::LANGUAGE).then(|| {
+                        Box::new(crate::highlight::Highlighter::new())
+                            as Box<dyn gpui_kit::component::input::InputHighlighter>
+                    })
+                }),
+                cx,
+            );
+            if is_biolang {
+                editor.lsp_mut().completion_provider = Some(std::rc::Rc::new(Completions {
+                    variables: self.known_variables.clone(),
+                }));
+            }
+            editor
+        });
+        if is_biolang {
+            Self::refresh_diagnostics(&editor, cx);
+        }
+        let id = self.next_doc;
+        let changes = cx.subscribe_in(
+            &editor,
+            window,
+            move |this, editor, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.mark_dirty(id, cx);
+                    if is_biolang {
+                        Self::refresh_diagnostics(editor, cx);
+                    }
+                }
+            },
+        );
+        self.push_doc(
+            path,
+            name,
+            DocKind::Script {
+                editor,
+                dirty: false,
+                _changes: changes,
+            },
+        );
+        cx.notify();
+    }
+
+    /// Underline the syntax errors in a script as it stands.
+    fn refresh_diagnostics(editor: &Entity<EditorState>, cx: &mut Context<Self>) {
+        editor.update(cx, |editor, cx| {
+            let text = editor.text().clone();
+            let source = text.to_string();
+            let Some(diagnostics) = editor.diagnostics_mut() else {
+                return;
+            };
+            diagnostics.reset(&text);
+            for problem in bl_language::diagnose(&source) {
+                // The service counts columns in characters; the editor wants
+                // UTF-16 units, so positions are worked out from the offsets.
+                let range = position_of(&source, problem.start)..position_of(&source, problem.end);
+                diagnostics.push(
+                    Diagnostic::new(range, problem.message)
+                        .with_severity(DiagnosticSeverity::Error)
+                        .with_source("biolang"),
+                );
+            }
+            cx.notify();
+        });
+    }
+
+    fn mark_dirty(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(index) = self.doc_index(id) else {
+            return;
+        };
+        if let DocKind::Script { dirty, .. } = &mut self.docs[index].kind {
+            if !*dirty {
+                *dirty = true;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Open `path` in a tab, or show the tab that already has it. Tabular
+    /// formats open in the viewer unless `as_text` asks for the editor.
+    fn open_path(&mut self, path: &Path, as_text: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let format = if as_text { None } else { viewer::Format::of(path) };
+        let image = if as_text { None } else { image_format(path) };
+        let in_viewer = format.is_some() || image.is_some();
+        let already = self.docs.iter().position(|doc| {
+            doc.path.as_deref() == Some(path) && doc.editor().is_none() == in_viewer
+        });
+        if let Some(index) = already {
+            self.activate(index, cx);
+            return;
+        }
+        let name = file_name(path);
+
+        if let Some(image) = image {
+            let too_large = std::fs::metadata(path)
+                .map(|metadata| metadata.len() > MAX_IMAGE_BYTES)
+                .unwrap_or(false);
+            if too_large {
+                self.status = format!("{name} is too large to show").into();
+            } else {
+                match std::fs::read(path) {
+                    Ok(bytes) => {
+                        let image = Arc::new(Image::from_bytes(image, bytes));
+                        self.push_doc(Some(path.to_path_buf()), &name, DocKind::Image(image));
+                        self.status = format!("Viewing {name}").into();
+                    }
+                    Err(error) => self.status = format!("Cannot open {name}: {error}").into(),
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some(format) = format {
+            match viewer::load(path, format) {
+                Ok(loaded) => {
+                    let pane = Self::table_pane(Arc::new(loaded.view), window, cx);
+                    self.push_doc(
+                        Some(path.to_path_buf()),
+                        &name,
+                        DocKind::Table {
+                            format: Some(format),
+                            pane,
+                            truncated: loaded.truncated,
+                        },
+                    );
+                    self.status = format!("Viewing {name}").into();
+                }
+                Err(error) => self.status = format!("{name}: {error}").into(),
+            }
+            cx.notify();
+            return;
+        }
+
+        if !files::is_editable(path) {
+            self.status = format!("{name} is not a text file").into();
+            cx.notify();
+            return;
+        }
+        let too_large = std::fs::metadata(path)
+            .map(|metadata| metadata.len() > files::MAX_EDITOR_BYTES)
+            .unwrap_or(false);
+        if too_large {
+            self.status = format!("{name} is too large to open in the editor").into();
+            cx.notify();
+            return;
+        }
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                self.add_script(Some(path.to_path_buf()), &name, &text, window, cx);
+                self.status = format!("Opened {name}").into();
+            }
+            Err(error) => {
+                self.status = format!("Cannot open {name}: {error}").into();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Open an embedded example as an unsaved copy: the one in the binary
+    /// cannot be edited, and saving asks where the copy should go.
+    fn open_example(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(example) = crate::library::examples().get(index) else {
+            return;
+        };
+        self.add_script(None, &example.name, example.source, window, cx);
+        self.status = format!("Example {} opened as a copy", example.name).into();
+    }
+
+    fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_doc().map(|doc| doc.id) {
+            self.close_doc(id, false, window, cx);
+        }
+    }
+
+    /// Close the window, settling tabs with unsaved changes one at a time.
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.docs.iter().find(|doc| doc.is_dirty()).map(|doc| doc.id) {
+            Some(id) => self.close_doc(id, true, window, cx),
+            None => window.remove_window(),
+        }
+    }
+
+    /// Close a tab, asking first if it has unsaved changes. With
+    /// `closing_window`, carry on closing the window afterwards.
+    fn close_doc(
+        &mut self,
+        id: usize,
+        closing_window: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.doc_index(id) else {
+            return;
+        };
+        if !self.docs[index].is_dirty() {
+            self.remove_doc(id, cx);
+            if closing_window {
+                self.close_window(window, cx);
+            }
+            return;
+        }
+        // Show what is being asked about.
+        self.activate(index, cx);
+        let name = self.docs[index].title();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Save changes to {name}?"),
+            Some("Your changes will be lost if you don't save them."),
+            &["Save", "Don't Save", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let save = match answer.await {
+                Ok(0) => true,
+                Ok(1) => false,
+                // Cancel, or the prompt was dismissed.
+                _ => return,
+            };
+            if save {
+                let known = this
+                    .update(cx, |this, _| {
+                        this.doc_index(id).and_then(|index| this.docs[index].path.clone())
+                    })
+                    .ok()
+                    .flatten();
+                let path = match known {
+                    Some(path) => path,
+                    None => {
+                        // Never saved: it needs a name first.
+                        let Ok(picked) = this.update(cx, |this, cx| this.prompt_save_path(id, cx))
+                        else {
+                            return;
+                        };
+                        match picked.await {
+                            Ok(Ok(Some(path))) => path,
+                            // No name chosen: keep the text rather than lose it.
+                            _ => return,
+                        }
+                    }
+                };
+                let saved = this
+                    .update(cx, |this, cx| this.write_doc(id, &path, cx))
+                    .unwrap_or(false);
+                if !saved {
+                    // The write failed and said so; do not throw the text away.
+                    return;
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.remove_doc(id, cx);
+                if closing_window {
+                    this.close_window(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn remove_doc(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(index) = self.doc_index(id) else {
+            return;
+        };
+        self.docs.remove(index);
+        // Keep showing the same tab, or the neighbour of the one that closed.
+        if self.active > index || self.active >= self.docs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        // The closed tab may have held focus; hand it to whatever shows now.
+        self.focus_editor = true;
+        cx.notify();
+    }
+
+    fn prompt_save_path(
+        &self,
+        id: usize,
+        cx: &mut Context<Self>,
+    ) -> futures::channel::oneshot::Receiver<gpui_kit::Result<Option<PathBuf>>> {
+        let directory = self
+            .workspace
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        // An example keeps its name; anything else is a new script.
+        let suggested = self
+            .doc_index(id)
+            .map(|index| self.docs[index].name.clone())
+            .filter(|name| name.ends_with(".bl"))
+            .unwrap_or_else(|| "untitled.bl".to_string());
+        cx.prompt_for_new_path(&directory, Some(&suggested))
+    }
+
+    /// Run the statement that reads a viewed file into a session variable.
+    fn load_into_session(&mut self, id: usize, cx: &mut Context<Self>) {
+        if self.running {
+            self.status = "A run is in progress; load the file when it finishes".into();
+            cx.notify();
+            return;
+        }
+        let Some(doc) = self.doc_index(id).map(|index| &self.docs[index]) else {
+            return;
+        };
+        let (Some(path), DocKind::Table { format: Some(format), .. }) = (&doc.path, &doc.kind) else {
+            return;
+        };
+        let code = viewer::load_statement(path, *format, |name| {
+            crate::highlight::KEYWORDS.contains(&name)
+                || crate::library::builtins()
+                    .iter()
+                    .any(|builtin| builtin.name == name)
+        });
+        self.push_line(&format!("bl> {code}"), LineKind::Input);
+        self.last_run_was_script = false;
+        self.start(code, None, true, 0, cx);
+    }
+
+    fn open_folder(&mut self, _: &OpenFolder, _: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| this.set_workspace(path, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.workspace.is_none() {
+                            if let Some(parent) = path.parent() {
+                                this.set_workspace(parent.to_path_buf(), cx);
+                            }
+                        }
+                        this.open_path(&path, false, window, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn save_file(&mut self, _: &SaveFile, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_doc() else {
+            return;
+        };
+        let id = doc.id;
+        if doc.editor().is_none() {
+            self.status = "Nothing to save: this tab is a viewer".into();
+            cx.notify();
+            return;
+        }
+        if let Some(path) = doc.path.clone() {
+            self.write_doc(id, &path, cx);
+            return;
+        }
+        let picked = self.prompt_save_path(id, cx);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = picked.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.write_doc(id, &path, cx);
+                    this.refresh_entries();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Write a script tab to `path` and make that its file. Returns whether
+    /// the write succeeded.
+    fn write_doc(&mut self, id: usize, path: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.doc_index(id) else {
+            return false;
+        };
+        let Some(editor) = self.docs[index].editor().cloned() else {
+            return false;
+        };
+        let text = editor.read(cx).value().to_string();
+        let saved = match std::fs::write(path, text) {
+            Ok(()) => {
+                let doc = &mut self.docs[index];
+                doc.path = Some(path.to_path_buf());
+                if let DocKind::Script { dirty, .. } = &mut doc.kind {
+                    *dirty = false;
+                }
+                self.status = format!("Saved {}", file_name(path)).into();
+                true
+            }
+            Err(error) => {
+                self.status = format!("Cannot save {}: {error}", file_name(path)).into();
+                false
+            }
+        };
+        cx.notify();
+        saved
+    }
+
+    fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_script(None, "untitled", "", window, cx);
+        self.status = "New file".into();
+    }
+
+    fn format_document(&mut self, _: &FormatDocument, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(editor), Some(id)) = (self.active_editor(), self.active_doc().map(|doc| doc.id))
+        else {
+            return;
+        };
+        let source = editor.read(cx).value().to_string();
+        // The formatter works on a parsed program. Asking it to format source
+        // that does not parse would at best do nothing and at worst rearrange
+        // code around the error, so say what is wrong instead.
+        if let Some(problem) = crate::session::syntax_error(&source) {
+            let first = problem.lines().next().unwrap_or("syntax error").to_string();
+            self.status = format!("Not formatted: {first}").into();
+            cx.notify();
+            return;
+        }
+        let formatted = bl_fmt::format_source(&source, bl_fmt::FormatOptions::default());
+        if formatted == source {
+            self.status = "Already formatted".into();
+        } else {
+            let cursor = editor.read(cx).cursor_position();
+            editor.update(cx, |editor, cx| {
+                editor.set_value(formatted, window, cx);
+                editor.set_cursor_position(cursor, window, cx);
+            });
+            self.mark_dirty(id, cx);
+            self.status = "Formatted".into();
+        }
+        cx.notify();
+    }
+
+    fn copy_console(&mut self, _: &CopyConsole, _: &mut Window, cx: &mut Context<Self>) {
+        let mut text = String::new();
+        for line in &self.console {
+            text.push_str(line.text.trim_end());
+            text.push('\n');
+        }
+        text.push_str(&self.console_partial);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+        self.status = "Console output copied".into();
+        cx.notify();
+    }
+
+    fn clear_console(&mut self, _: &ClearConsole, _: &mut Window, cx: &mut Context<Self>) {
+        self.console_dropped += self.console.len() as u64;
+        self.console.clear();
+        self.console_partial.clear();
+        cx.notify();
+    }
+
+    fn set_theme(mode: Option<ThemeMode>, window: &mut Window, cx: &mut Context<Self>) {
+        match mode {
+            Some(mode) => Theme::change(mode, Some(window), cx),
+            None => Theme::sync_system_appearance(Some(window), cx),
+        }
+        crate::settings::save_theme(mode);
+        cx.refresh_windows();
+    }
+
+    // ---- results ---------------------------------------------------------
+
+    fn table_pane(view: Arc<TableView>, window: &mut Window, cx: &mut Context<Self>) -> TablePane {
+        let grid = Grid::new(view.clone());
+        let state = cx.new(|cx| TableState::new(grid, window, cx));
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter (e.g. chrom=chr17 padj<0.05)")
+        });
+        let grid_state = state.clone();
+        let changes = cx.subscribe_in(
+            &filter,
+            window,
+            move |_, filter, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let text = filter.read(cx).value().to_string();
+                    grid_state.update(cx, |state, cx| {
+                        state.delegate_mut().set_filter(&text);
+                        state.refresh(cx);
+                    });
+                    cx.notify();
+                }
+            },
+        );
+        TablePane {
+            view,
+            state,
+            filter,
+            _changes: changes,
+        }
+    }
+
+    /// Show a result table full-width in a centre tab of its own, sharing the
+    /// underlying `TableView` data without copying it.
+    fn open_table_in_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Shown::Table(existing)) = self.results.get(index) else {
+            return;
+        };
+        let view = existing.view.clone();
+        let pane = Self::table_pane(view, window, cx);
+        self.push_doc(
+            None,
+            &format!("Table {}", index + 1),
+            DocKind::Table {
+                format: None,
+                pane,
+                truncated: false,
+            },
+        );
+        cx.notify();
+    }
+
+    /// Show a session variable: evaluate its name, as typing it would.
+    fn view_variable(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        self.push_line(&format!("bl> {name}"), LineKind::Input);
+        self.last_run_was_script = false;
+        self.start(name.to_string(), None, true, 0, cx);
+    }
+
+    fn clear_results(&mut self, _: &ClearResults, _: &mut Window, cx: &mut Context<Self>) {
+        self.results.clear();
+        self.pending.clear();
+        self.selected_result = 0;
+        cx.notify();
+    }
+
+    /// Show a plot at the size of the centre area, in a tab of its own.
+    fn open_plot_in_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(Shown::Plot { image, .. }) = self.results.get(index) else {
+            return;
+        };
+        let image = image.clone();
+        self.push_doc(None, &format!("Plot {}", index + 1), DocKind::Image(image));
+        cx.notify();
+    }
+
+    /// Ask where to save a plot, then write it there.
+    fn save_plot(&mut self, index: usize, kind: PlotFile, cx: &mut Context<Self>) {
+        let Some(Shown::Plot { svg, .. }) = self.results.get(index) else {
+            return;
+        };
+        let svg = svg.clone();
+        let directory = self
+            .workspace
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let suggested = match kind {
+            PlotFile::Svg => "plot.svg",
+            PlotFile::Png => "plot.png",
+        };
+        let picked = cx.prompt_for_new_path(&directory, Some(suggested));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = picked.await else {
+                return;
+            };
+            let written = match kind {
+                PlotFile::Svg => std::fs::write(&path, svg.as_bytes()).map_err(|e| e.to_string()),
+                PlotFile::Png => {
+                    crate::plot_export::png(&svg, crate::plot_export::SCALE).and_then(|bytes| {
+                        std::fs::write(&path, bytes).map_err(|error| error.to_string())
+                    })
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.status = match written {
+                    Ok(()) => format!("Saved {}", file_name(&path)),
+                    Err(error) => format!("Cannot save {}: {error}", file_name(&path)),
+                }
+                .into();
+                this.refresh_entries();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn adopt_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for view in std::mem::take(&mut self.pending) {
+            let shown = match view {
+                ResultView::Table(view) => Shown::Table(Self::table_pane(view, window, cx)),
+                ResultView::Plot(svg) => Shown::Plot {
+                    image: Arc::new(Image::from_bytes(
+                        ImageFormat::Svg,
+                        svg.as_bytes().to_vec(),
+                    )),
+                    svg,
+                },
+            };
+            self.results.push(shown);
+            if self.results.len() > MAX_RESULTS {
+                let excess = self.results.len() - MAX_RESULTS;
+                self.results.drain(..excess);
+            }
+            // The newest result is the one just asked for.
+            self.selected_result = self.results.len() - 1;
+        }
+    }
+
+    // ---- rendering -------------------------------------------------------
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self
+            .active_doc()
+            .map(|doc| doc.title())
+            .unwrap_or_default();
+
+        h_flex()
+            .h(px(40.))
+            .px_3()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().title_bar)
+            .child(self.menu_bar.clone())
+            .child(div().flex_1().text_center().text_sm().child(title))
+            .child(
+                Button::new("pipe-xray-toggle")
+                    .small()
+                    .ghost()
+                    .label(if self.trace_pipes {
+                        "X-Ray: On"
+                    } else {
+                        "X-Ray: Off"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_pipe_trace(&TogglePipeTrace, window, cx)
+                    })),
+            )
+            .child(if self.running {
+                Button::new("stop")
+                    .small()
+                    .danger()
+                    .label("Stop  Shift+F5")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.stop_run(&StopRun, window, cx)),
+                    )
+            } else {
+                Button::new("run")
+                    .small()
+                    .primary()
+                    .label("Run  F5")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.run_script(&RunScript, window, cx)),
+                    )
+            })
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match self.sidebar {
+            SidebarTab::Files => self.render_files(cx).into_any_element(),
+            SidebarTab::Examples => self.render_examples(cx).into_any_element(),
+            SidebarTab::Help => self.render_help(cx).into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .bg(cx.theme().sidebar)
+            .child(
+                TabBar::new("sidebar-tabs")
+                    .selected_index(self.sidebar as usize)
+                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                        this.sidebar = SidebarTab::ALL[(*index).min(SidebarTab::ALL.len() - 1)];
+                        crate::settings::save_sidebar(this.sidebar.word());
+                        cx.notify();
+                    }))
+                    .children(
+                        SidebarTab::ALL
+                            .iter()
+                            .map(|tab| Tab::new().label(tab.label())),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(body))
+    }
+
+    fn render_files(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let heading = match &self.workspace {
+            Some(root) => file_name(root),
+            None => "No folder open".to_string(),
+        };
+        let current = self.active_doc().and_then(|doc| doc.path.clone());
+
+        v_flex()
+            .size_full()
+            .child(panel_heading(heading, cx))
+            .child(
+                div()
+                    .id("files")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .children(self.entries.iter().enumerate().map(|(index, entry)| {
+                        let is_current = current.as_deref() == Some(entry.path.as_path());
+                        let label = if entry.is_dir {
+                            let marker = if self.expanded.contains(&entry.path) {
+                                "▾"
+                            } else {
+                                "▸"
+                            };
+                            format!("{marker} {}", entry.name)
+                        } else {
+                            format!("   {}", entry.name)
+                        };
+                        let entry = entry.clone();
+                        div()
+                            .id(("file", index))
+                            .pl(px(8. + 14. * entry.depth as f32))
+                            .pr_2()
+                            .py_0p5()
+                            .truncate()
+                            .cursor_pointer()
+                            .when(is_current, |row| row.bg(cx.theme().list_active))
+                            .hover(|row| row.bg(cx.theme().list_hover))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.click_entry(&entry, window, cx)
+                            }))
+                    })),
+            )
+    }
+
+    fn render_examples(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let examples = crate::library::examples();
+        let mut rows = Vec::new();
+        let mut group = "";
+        for (index, example) in examples.iter().enumerate() {
+            if example.group != group {
+                group = &example.group;
+                rows.push(
+                    div()
+                        .px_3()
+                        .pt_2()
+                        .pb_0p5()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(example.group.clone())
+                        .into_any_element(),
+                );
+            }
+            rows.push(
+                div()
+                    .id(("example", index))
+                    .pl_5()
+                    .pr_2()
+                    .py_0p5()
+                    .truncate()
+                    .cursor_pointer()
+                    .hover(|row| row.bg(cx.theme().list_hover))
+                    .child(example.name.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_example(index, window, cx)
+                    }))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .id("examples")
+            .size_full()
+            .overflow_y_scroll()
+            .text_sm()
+            .children(rows)
+    }
+
+    fn render_help(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+        let query = self.help_search.read(cx).value().to_string();
+        let matches = crate::library::search_builtins(&query);
+        let selected = self
+            .help_selected
+            .as_deref()
+            .and_then(|name| crate::library::builtins().iter().find(|b| b.name == name));
+
+        v_flex()
+            .size_full()
+            .child(div().p_2().child(Input::new(&self.help_search).small()))
+            .child(
+                div()
+                    .id("help-results")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .when(matches.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .p_3()
+                                .text_color(muted)
+                                .child("No builtin matches that."),
+                        )
+                    })
+                    .children(matches.into_iter().enumerate().map(|(index, builtin)| {
+                        let is_selected = selected.is_some_and(|s| s.name == builtin.name);
+                        let name = builtin.name.clone();
+                        h_flex()
+                            .id(("builtin", index))
+                            .px_3()
+                            .py_0p5()
+                            .gap_2()
+                            .cursor_pointer()
+                            .when(is_selected, |row| row.bg(cx.theme().list_active))
+                            .hover(|row| row.bg(cx.theme().list_hover))
+                            .child(div().font_family(mono.clone()).child(builtin.name.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(builtin.category.clone()),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.help_selected = Some(name.clone());
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .when_some(selected, |pane, builtin| {
+                pane.child(
+                    v_flex()
+                        .p_3()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .text_sm()
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .child(builtin.signature.clone()),
+                        )
+                        .child(div().text_color(muted).child(builtin.summary.clone()))
+                        .when_some(builtin.example.clone(), |detail, example| {
+                            detail.child(
+                                div()
+                                    .mt_1()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(cx.theme().muted)
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .child(example),
+                            )
+                        }),
+                )
+            })
+    }
+
+    fn render_documents(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let tabs = self.docs.iter().enumerate().map(|(index, doc)| {
+            let id = doc.id;
+            let is_active = index == self.active;
+            let title = if doc.is_dirty() {
+                format!("{} •", doc.title())
+            } else {
+                doc.title()
+            };
+            h_flex()
+                .id(("doc", id))
+                .h_full()
+                .flex_none()
+                .pl_3()
+                .pr_1()
+                .gap_1()
+                .items_center()
+                .text_sm()
+                .border_r_1()
+                .border_color(cx.theme().border)
+                .cursor_pointer()
+                .when(is_active, |tab| tab.bg(cx.theme().background))
+                .when(!is_active, |tab| tab.text_color(muted))
+                .child(title)
+                .child(
+                    div()
+                        .id(("close-doc", id))
+                        .px_1p5()
+                        .rounded_sm()
+                        .text_color(muted)
+                        .hover(|close| close.bg(cx.theme().list_hover))
+                        .child("×")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            // The tab under the button must not also take the click.
+                            cx.stop_propagation();
+                            this.close_doc(id, false, window, cx);
+                        })),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(index) = this.doc_index(id) {
+                        this.activate(index, cx);
+                    }
+                }))
+        })
+        .collect::<Vec<_>>();
+
+        let body = match self.active_doc() {
+            None => div()
+                .size_full()
+                .p_4()
+                .text_sm()
+                .text_color(muted)
+                .child("Nothing is open. Ctrl+N starts a script; Ctrl+O opens a file.")
+                .into_any_element(),
+            Some(doc) => match &doc.kind {
+                DocKind::Script { editor, .. } => Editor::new(editor)
+                    .h_full()
+                    .bordered(false)
+                    .into_any_element(),
+                DocKind::Image(image) => picture(image, 16.).into_any_element(),
+                DocKind::Table {
+                    format,
+                    pane,
+                    truncated,
+                } => {
+                    let (shown, show_stats, stats) = {
+                        let grid = pane.state.read(cx).delegate();
+                        (grid.shown(), grid.show_stats, grid.stats.clone())
+                    };
+                    let id = doc.id;
+                    let path = doc.path.clone();
+                    let state_for_stats = pane.state.clone();
+                    let filter_for_stats = pane.filter.clone();
+                    let caption = match format {
+                        Some(format) => viewer_caption(*format, &pane.view, shown, *truncated),
+                        None => table_caption(&pane.view, shown),
+                    };
+                    v_flex()
+                        .size_full()
+                        .child(
+                            h_flex()
+                                .px_3()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(caption),
+                                )
+                                .child(div().w(px(240.)).child(Input::new(&pane.filter).small()))
+                                .child(
+                                    Button::new(("doc-stats", id))
+                                        .small()
+                                        .ghost()
+                                        .label(if show_stats { "Stats ✓" } else { "Stats" })
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            state_for_stats.update(cx, |state, cx| {
+                                                state.delegate_mut().toggle_stats();
+                                                cx.notify();
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(path.as_deref().is_some_and(files::is_editable), |bar| {
+                                    let path = path.clone();
+                                    bar.child(
+                                        Button::new("open-as-text")
+                                            .small()
+                                            .ghost()
+                                            .label("Open as Text")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(path) = &path {
+                                                    this.open_path(path, true, window, cx);
+                                                }
+                                            })),
+                                    )
+                                })
+                                .when(format.is_some(), |bar| {
+                                    bar.child(
+                                        Button::new("load-into-session")
+                                            .small()
+                                            .primary()
+                                            .label("Load into Session")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.load_into_session(id, cx)
+                                            })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .child(DataTable::new(&pane.state).stripe(true)),
+                                )
+                                .when(show_stats, |row| {
+                                    row.child(
+                                        div()
+                                            .w(px(280.))
+                                            .flex_none()
+                                            .h_full()
+                                            .border_l_1()
+                                            .border_color(cx.theme().border)
+                                            .child(self.render_column_stats(
+                                                id,
+                                                &stats,
+                                                filter_for_stats.clone(),
+                                                cx,
+                                            )),
+                                    )
+                                }),
+                        )
+                        .into_any_element()
+                }
+            },
+        };
+
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .id("doc-tabs")
+                    .h(px(32.))
+                    .flex_none()
+                    .overflow_x_scroll()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().title_bar)
+                    .children(tabs),
+            )
+            .child(div().flex_1().min_h_0().child(body))
+    }
+
+    fn render_console(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (output, input, warning, error, note) = (
+            theme.foreground,
+            theme.primary,
+            theme.warning,
+            theme.danger,
+            theme.muted_foreground,
+        );
+
+        v_flex()
+            .size_full()
+            .child(panel_heading("Console", cx))
+            .child(
+                div()
+                    .id("console")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.console_scroll)
+                    .px_3()
+                    .py_1()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_sm()
+                    .children(self.console.iter().enumerate().map(|(index, line)| {
+                        let number = self.console_dropped + index as u64;
+                        gpui_kit::base::SelectableText::with_handle(
+                            ("console-line", number),
+                            self.console_selection.clone(),
+                            line.text.clone(),
+                        )
+                        .document_order(number)
+                        .text_style(gpui_kit::TextStyleRefinement {
+                            color: Some(match line.kind {
+                                LineKind::Output => output,
+                                LineKind::Input => input,
+                                LineKind::Warning => warning,
+                                LineKind::Error => error,
+                                LineKind::Note => note,
+                            }),
+                            ..Default::default()
+                        })
+                    })),
+            )
+            .child(
+                div()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .key_context("Repl")
+                    .on_action(cx.listener(Self::history_previous))
+                    .on_action(cx.listener(Self::history_next))
+                    .child(Input::new(&self.repl).small()),
+            )
+    }
+
+    fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let alert = self.pipe_stages.iter().any(|s| s.failed || s.emptied);
+        let xray_label = if alert {
+            format!("Pipe X-Ray ({}) !", self.pipe_stages.len())
+        } else {
+            format!("Pipe X-Ray ({})", self.pipe_stages.len())
+        };
+        let selected = match self.inspector {
+            InspectorTab::Variables => 0,
+            InspectorTab::PipeXRay => 1,
+        };
+        let body = match self.inspector {
+            InspectorTab::Variables => self.render_variables(cx).into_any_element(),
+            InspectorTab::PipeXRay => self.render_pipe_xray(cx).into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .child(
+                TabBar::new("inspector-tabs")
+                    .selected_index(selected)
+                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                        this.inspector = match *index {
+                            1 => InspectorTab::PipeXRay,
+                            _ => InspectorTab::Variables,
+                        };
+                        cx.notify();
+                    }))
+                    .child(Tab::new().label(format!("Variables ({})", self.variables.len())))
+                    .child(Tab::new().label(xray_label)),
+            )
+            .child(div().flex_1().min_h_0().child(body))
+    }
+
+    fn render_variables(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        div()
+            .id("variables")
+            .size_full()
+            .overflow_y_scroll()
+            .text_sm()
+            .when(self.variables.is_empty(), |list| {
+                list.child(
+                    div()
+                        .p_3()
+                        .text_color(muted)
+                        .child("Variables defined by a run appear here."),
+                )
+            })
+            .children(self.variables.iter().enumerate().map(|(index, variable)| {
+                let name = variable.name.clone();
+                h_flex()
+                    .id(("variable", index))
+                    .cursor_pointer()
+                    .hover(|row| row.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.view_variable(&name, cx)
+                    }))
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.5))
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(variable.name.clone()),
+                    )
+                    .child(div().text_color(muted).child(variable.kind.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_color(muted)
+                            .child(variable.summary.clone()),
+                    )
+            }))
+    }
+
+    fn render_pipe_xray(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let warning = theme.warning;
+        let danger = theme.danger;
+        let primary = theme.primary;
+        let border = theme.border;
+        let hover_bg = theme.list_hover;
+        let mono = theme.mono_font_family.clone();
+
+        let has_failure = self.pipe_stages.iter().any(|s| s.failed);
+        let has_emptied = self.pipe_stages.iter().any(|s| s.emptied);
+        let summary_color = if has_failure {
+            danger
+        } else if has_emptied {
+            warning
+        } else {
+            muted
+        };
+
+        v_flex()
+            .size_full()
+            .when(!self.pipe_stages.is_empty(), |panel| {
+                panel.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .text_color(summary_color)
+                        .border_b_1()
+                        .border_color(border)
+                        .child(crate::pipe_xray::summary(&self.pipe_stages)),
+                )
+            })
+            .child(
+                div()
+                    .id("pipe-xray")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .when(self.pipe_stages.is_empty(), |list| {
+                        let message = if self.trace_pipes {
+                            "Run a script with |> stages to inspect row counts and timings."
+                        } else {
+                            "Pipe X-Ray is off. Enable X-Ray in the toolbar or Run menu."
+                        };
+                        list.child(div().p_3().text_color(muted).child(message))
+                    })
+                    .children(self.pipe_stages.iter().enumerate().map(|(index, stage)| {
+                        let file = stage.file.clone();
+                        let line = stage.line;
+                        let accent = if stage.failed {
+                            danger
+                        } else if stage.emptied {
+                            warning
+                        } else {
+                            primary
+                        };
+                        let flow_color = if stage.failed {
+                            danger
+                        } else if stage.emptied {
+                            warning
+                        } else {
+                            muted
+                        };
+                        let mut flow = stage.flow_label();
+                        if stage.emptied {
+                            flow.push_str(" · emptied here");
+                        } else if stage.failed && stage.calls > 1 {
+                            flow.push_str(&format!(
+                                " · failed {}/{}",
+                                group_thousands(stage.failures as usize),
+                                group_thousands(stage.calls as usize)
+                            ));
+                        }
+                        let timing = if stage.calls > 1 {
+                            format!("{} (×{})", stage.elapsed_text, group_thousands(stage.calls as usize))
+                        } else {
+                            stage.elapsed_text.clone()
+                        };
+                        let bar_width = stage.time_share.clamp(0.02, 1.0);
+
+                        v_flex()
+                            .id(("pipe-stage", index))
+                            .cursor_pointer()
+                            .hover(move |row| row.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.jump_to_stage(file.clone(), line, window, cx)
+                            }))
+                            .px_3()
+                            .py_1()
+                            .gap_1()
+                            .border_b_1()
+                            .border_color(border.opacity(0.5))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_xs()
+                                            .font_family(mono.clone())
+                                            .text_color(muted)
+                                            .child(stage.place.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono.clone())
+                                            .child(stage.stage.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(timing),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(flow_color)
+                                    .child(flow),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(3.))
+                                    .bg(border.opacity(0.4))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui_kit::relative(bar_width))
+                                            .bg(accent),
+                                    ),
+                            )
+                    })),
+            )
+    }
+
+    fn render_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let body = match self.results.get(self.selected_result) {
+            None => div()
+                .size_full()
+                .p_3()
+                .text_sm()
+                .text_color(muted)
+                .child("Tables and plots a run displays appear here.")
+                .into_any_element(),
+            Some(Shown::Table(pane)) => {
+                let index = self.selected_result;
+                let (shown, show_stats, stats) = {
+                    let grid = pane.state.read(cx).delegate();
+                    (grid.shown(), grid.show_stats, grid.stats.clone())
+                };
+                let state_for_stats = pane.state.clone();
+                let filter_for_stats = pane.filter.clone();
+                v_flex()
+                    .size_full()
+                    .child(
+                        h_flex()
+                            .px_3()
+                            .py_1()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(table_caption(&pane.view, shown)),
+                            )
+                            .child(div().w(px(155.)).child(Input::new(&pane.filter).small()))
+                            .child(
+                                Button::new(("result-stats", index))
+                                    .small()
+                                    .ghost()
+                                    .label(if show_stats { "Stats ✓" } else { "Stats" })
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        state_for_stats.update(cx, |state, cx| {
+                                            state.delegate_mut().toggle_stats();
+                                            cx.notify();
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(("table-open", index))
+                                    .small()
+                                    .ghost()
+                                    .label("Tab")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_table_in_tab(index, window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(DataTable::new(&pane.state).stripe(true)),
+                    )
+                    .when(show_stats, |col| {
+                        col.child(
+                            div()
+                                .h(px(210.))
+                                .flex_none()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .child(self.render_column_stats(
+                                    10_000 + index,
+                                    &stats,
+                                    filter_for_stats.clone(),
+                                    cx,
+                                )),
+                        )
+                    })
+                    .into_any_element()
+            }
+            Some(Shown::Plot { image, .. }) => {
+                let index = self.selected_result;
+                v_flex()
+                    .size_full()
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .gap_1()
+                            .justify_end()
+                            .child(
+                                Button::new("plot-open")
+                                    .small()
+                                    .ghost()
+                                    .label("Open in Tab")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_plot_in_tab(index, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("plot-svg")
+                                    .small()
+                                    .ghost()
+                                    .label("Save SVG…")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.save_plot(index, PlotFile::Svg, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("plot-png")
+                                    .small()
+                                    .ghost()
+                                    .label("Save PNG…")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.save_plot(index, PlotFile::Png, cx)
+                                    })),
+                            ),
+                    )
+                    .child(div().flex_1().min_h_0().child(picture(image, 8.)))
+                    .into_any_element()
+            }
+        };
+
+        v_flex()
+            .size_full()
+            .child(
+                TabBar::new("results")
+                    .selected_index(self.selected_result)
+                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                        this.selected_result = *index;
+                        cx.notify();
+                    }))
+                    .children(self.results.iter().enumerate().map(|(index, shown)| {
+                        let kind = match shown {
+                            Shown::Table(_) => "Table",
+                            Shown::Plot { .. } => "Plot",
+                        };
+                        Tab::new().label(format!("{kind} {}", index + 1))
+                    })),
+            )
+            .child(div().flex_1().min_h_0().child(body))
+    }
+
+    fn render_column_stats(
+        &self,
+        scope_id: usize,
+        stats: &[crate::table_stats::ColumnSummary],
+        filter_input: Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use crate::table_stats::{format_stat, ColumnDetail};
+
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let warning = theme.warning;
+        let primary = theme.primary;
+        let border = theme.border;
+        let hover_bg = theme.list_hover;
+        let mono = theme.mono_font_family.clone();
+
+        v_flex()
+            .size_full()
+            .child(panel_heading(
+                format!("Column Stats ({} cols)", stats.len()),
+                cx,
+            ))
+            .child(
+                div()
+                    .id(("col-stats-list", scope_id))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .text_xs()
+                    .when(stats.is_empty(), |list| {
+                        list.child(div().p_3().text_color(muted).child("No columns to summarize."))
+                    })
+                    .children(stats.iter().enumerate().map(|(col_ix, col)| {
+                        let missing_text = if col.missing == 0 {
+                            "0 NA".to_string()
+                        } else {
+                            format!(
+                                "{} NA ({:.1}%)",
+                                group_thousands(col.missing),
+                                col.missing_pct()
+                            )
+                        };
+                        let missing_color = if col.missing > 0 { warning } else { muted };
+                        let unique_text = format!("{} uniq", group_thousands(col.unique));
+
+                        let detail_el = match &col.detail {
+                            ColumnDetail::Empty => div()
+                                .text_color(muted)
+                                .child("All values missing")
+                                .into_any_element(),
+                            ColumnDetail::Numeric(num) => v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .h(px(28.))
+                                        .w_full()
+                                        .items_end()
+                                        .gap(px(2.))
+                                        .px_1()
+                                        .pt_1()
+                                        .rounded_sm()
+                                        .bg(border.opacity(0.2))
+                                        .children(num.bins.iter().map(|&height| {
+                                            if height <= 0.0 {
+                                                div().flex_1().h(px(1.)).bg(border.opacity(0.5))
+                                            } else {
+                                                div()
+                                                    .flex_1()
+                                                    .h(gpui_kit::relative(height.clamp(0.08, 1.0)))
+                                                    .bg(primary)
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .font_family(mono.clone())
+                                        .text_color(muted)
+                                        .child(format!("min {}", format_stat(num.min)))
+                                        .child(format!("med {}", format_stat(num.median)))
+                                        .child(format!("max {}", format_stat(num.max))),
+                                )
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .font_family(mono.clone())
+                                        .text_color(muted)
+                                        .child(format!(
+                                            "μ {} ± {}",
+                                            format_stat(num.mean),
+                                            format_stat(num.sd)
+                                        ))
+                                        .child(format!(
+                                            "IQR {}–{}",
+                                            format_stat(num.q25),
+                                            format_stat(num.q75)
+                                        )),
+                                )
+                                .into_any_element(),
+                            ColumnDetail::Categorical(top) => {
+                                let col_name = col.name.clone();
+                                v_flex()
+                                    .gap_0p5()
+                                    .children(top.iter().enumerate().map(|(cat_ix, item)| {
+                                        let filter_input = filter_input.clone();
+                                        let clause = format_filter_clause(&col_name, &item.value);
+                                        let share = item.share.clamp(0.03, 1.0);
+                                        v_flex()
+                                            .id(("cat-bar", scope_id * 10_000 + col_ix * 16 + cat_ix))
+                                            .cursor_pointer()
+                                            .rounded_sm()
+                                            .px_1()
+                                            .py_0p5()
+                                            .hover(move |row| row.bg(hover_bg))
+                                            .on_click(cx.listener(move |_, _, window, cx| {
+                                                let current =
+                                                    filter_input.read(cx).value().to_string();
+                                                let next = if current.trim().is_empty() {
+                                                    clause.clone()
+                                                } else if current.contains(&clause) {
+                                                    current
+                                                } else {
+                                                    format!("{} {clause}", current.trim_end())
+                                                };
+                                                filter_input.update(cx, |input, cx| {
+                                                    input.set_value(next, window, cx)
+                                                });
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .font_family(mono.clone())
+                                                            .child(item.value.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_color(muted)
+                                                            .child(group_thousands(item.count)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(2.))
+                                                    .bg(border.opacity(0.35))
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(gpui_kit::relative(share))
+                                                            .bg(primary),
+                                                    ),
+                                            )
+                                    }))
+                                    .into_any_element()
+                            }
+                        };
+
+                        v_flex()
+                            .px_3()
+                            .py_2()
+                            .gap_1()
+                            .border_b_1()
+                            .border_color(border.opacity(0.5))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono.clone())
+                                            .child(col.name.clone()),
+                                    )
+                                    .child(div().text_color(muted).child(col.kind))
+                                    .child(div().text_color(muted).child(unique_text))
+                                    .child(div().text_color(missing_color).child(missing_text)),
+                            )
+                            .child(detail_el)
+                    })),
+            )
+    }
+
+    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let folder = self
+            .workspace
+            .as_ref()
+            .map(|root| root.display().to_string())
+            .unwrap_or_default();
+        h_flex()
+            .h(px(24.))
+            .px_3()
+            .gap_4()
+            .items_center()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().title_bar)
+            .child(self.status.clone())
+            .child(div().flex_1())
+            .child(folder)
+    }
+}
+
+impl Render for Studio {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.adopt_pending(window, cx);
+        if self.focus_editor {
+            // A viewer tab has nothing to type into; the window itself takes
+            // focus so the key bindings still have somewhere to dispatch from.
+            match self.active_editor() {
+                Some(editor) => editor.update(cx, |editor, cx| editor.focus(window, cx)),
+                None => self.focus.focus(window, cx),
+            }
+            // A request made before the first layout can be dropped, so keep
+            // asking, one frame at a time, until something holds focus.
+            if window.focused(cx).is_some() {
+                self.focus_editor = false;
+            } else {
+                window.request_animation_frame();
+            }
+        }
+
+        v_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .on_action(cx.listener(Self::run_script))
+            .on_action(cx.listener(Self::save_file))
+            .on_action(cx.listener(Self::open_file))
+            .on_action(cx.listener(Self::open_folder))
+            .on_action(cx.listener(Self::new_file))
+            .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(Self::format_document))
+            .on_action(cx.listener(Self::clear_console))
+            .on_action(cx.listener(Self::clear_results))
+            .on_action(cx.listener(Self::toggle_pipe_trace))
+            .on_action(cx.listener(Self::copy_console))
+            .on_action(cx.listener(Self::stop_run))
+            .on_action(cx.listener(Self::run_selection))
+            .on_action(cx.listener(|_, _: &ThemeLight, window, cx| {
+                Self::set_theme(Some(ThemeMode::Light), window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &ThemeDark, window, cx| {
+                Self::set_theme(Some(ThemeMode::Dark), window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &ThemeSystem, window, cx| {
+                Self::set_theme(None, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Quit, window, cx| {
+                this.close_window(window, cx)
+            }))
+            .child(self.render_toolbar(cx))
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("columns")
+                        .child(
+                            resizable_panel()
+                                .size(px(230.))
+                                .child(self.render_sidebar(cx)),
+                        )
+                        .child(
+                            resizable_panel().child(
+                                v_resizable("work")
+                                    // Taken out of flow: a wide table would
+                                    // otherwise count as this panel's natural
+                                    // width and squeeze the panels beside it.
+                                    .child(resizable_panel().child(
+                                        div().size_full().relative().child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .child(self.render_documents(cx)),
+                                        ),
+                                    ))
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(260.))
+                                            .child(self.render_console(cx)),
+                                    ),
+                            ),
+                        )
+                        .child(
+                            resizable_panel().size(px(460.)).child(
+                                v_resizable("inspect")
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(240.))
+                                            .child(self.render_inspector(cx)),
+                                    )
+                                    .child(resizable_panel().child(self.render_results(cx))),
+                            ),
+                        ),
+                ),
+            )
+            .child(self.render_status(cx))
+    }
+}
+
+fn panel_heading(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
+    div()
+        .px_3()
+        .py_1()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(text.into())
+}
+
+/// An image fitted inside its panel, on white: plots and figures are drawn
+/// for a light page, and a dark panel behind them hides axis text.
+///
+/// The image is pinned to the panel's edges instead of sized as a flow child,
+/// because a flow child keeps its aspect ratio by growing past the panel.
+fn picture(image: &Arc<Image>, margin: f32) -> impl IntoElement {
+    div()
+        .size_full()
+        .p(px(margin))
+        .bg(gpui_kit::white())
+        .child(
+            div().size_full().relative().overflow_hidden().child(
+                img(image.clone())
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            ),
+        )
+}
+
+/// Image files larger than this are not decoded into a tab.
+const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+
+/// The image format of `path`, judged by extension, if the viewer shows it.
+fn image_format(path: &Path) -> Option<ImageFormat> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "svg" => ImageFormat::Svg,
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "gif" => ImageFormat::Gif,
+        "webp" => ImageFormat::Webp,
+        "bmp" => ImageFormat::Bmp,
+        _ => return None,
+    })
+}
+
+fn viewer_caption(format: viewer::Format, view: &TableView, shown: usize, truncated: bool) -> String {
+    let rows = group_thousands(view.rows.len());
+    let columns = view.columns.len();
+    let format = format.label();
+    let mut caption = if truncated {
+        format!("{format} · first {rows} rows × {columns} cols; the file has more")
+    } else {
+        format!("{format} · {rows} rows × {columns} cols")
+    };
+    if shown < view.rows.len() {
+        caption.push_str(&format!(" · {} match the filter", group_thousands(shown)));
+    }
+    caption
+}
+
+fn table_caption(view: &TableView, shown: usize) -> String {
+    let total = group_thousands(view.total_rows);
+    let columns = view.columns.len();
+    let mut caption = if view.rows.len() < view.total_rows {
+        format!(
+            "{total} rows × {columns} cols, showing the first {}",
+            group_thousands(view.rows.len())
+        )
+    } else {
+        format!("{total} rows × {columns} cols")
+    };
+    if shown < view.rows.len() {
+        caption.push_str(&format!(" · {} match the filter", group_thousands(shown)));
+    }
+    caption
+}
+
+/// The editor position of byte `offset` in `source`. Columns count UTF-16
+/// units, which is what the editor's positions use.
+fn position_of(source: &str, offset: usize) -> Position {
+    let before = &source[..offset.min(source.len())];
+    let line = before.matches('\n').count();
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |tail| tail.encode_utf16().count());
+    Position::new(line as u32, column as u32)
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Completions for a script editor: see [`crate::complete`].
+struct Completions {
+    variables: std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>,
+}
+
+impl CompletionProvider for Completions {
+    fn completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: lsp_types::CompletionContext,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Task<gpui_kit::Result<lsp_types::CompletionResponse>> {
+        let source = text.to_string();
+        let found = crate::complete::candidates(&source, offset, &self.variables.borrow());
+        // Each item says what it replaces, so choosing one swaps the whole
+        // word even when the menu opened part-way through typing it.
+        let start = crate::complete::prefix_start(&source, offset);
+        let range = lsp_types::Range::new(position_of(&source, start), position_of(&source, offset));
+        let items = found
+            .into_iter()
+            .enumerate()
+            .map(|(index, candidate)| lsp_types::CompletionItem {
+                kind: Some(match candidate.kind {
+                    crate::complete::Kind::Variable | crate::complete::Kind::Name => {
+                        lsp_types::CompletionItemKind::VARIABLE
+                    }
+                    crate::complete::Kind::Function => lsp_types::CompletionItemKind::FUNCTION,
+                    crate::complete::Kind::Keyword => lsp_types::CompletionItemKind::KEYWORD,
+                }),
+                detail: Some(candidate.detail),
+                documentation: candidate.documentation.map(lsp_types::Documentation::String),
+                // Keep the order given: nearest names first.
+                sort_text: Some(format!("{index:04}")),
+                text_edit: Some(lsp_types::CompletionTextEdit::Edit(lsp_types::TextEdit {
+                    range,
+                    new_text: candidate.label.clone(),
+                })),
+                label: candidate.label,
+                ..Default::default()
+            })
+            .collect();
+        Task::ready(Ok(lsp_types::CompletionResponse::Array(items)))
+    }
+
+    fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
+        !new_text.is_empty()
+            && new_text
+                .chars()
+                .all(|character| character.is_alphanumeric() || character == '_')
+    }
+}
+
+/// The virtualised grid over one displayed table.
+pub struct Grid {
+    view: Arc<TableView>,
+    columns: Vec<Column>,
+    filter: String,
+    sort: Option<(usize, Direction)>,
+    /// The rows on screen, as indices into `view.rows`.
+    order: Vec<usize>,
+    /// Whether the Column Statistics drawer is open for this grid.
+    show_stats: bool,
+    /// Cached summary statistics over `order` when `show_stats` is true.
+    stats: Vec<crate::table_stats::ColumnSummary>,
+}
+
+impl Grid {
+    fn new(view: Arc<TableView>) -> Self {
+        let columns = view
+            .columns
+            .iter()
+            .zip(&view.types)
+            .enumerate()
+            .map(|(index, (name, kind))| {
+                // Wide enough for the header and the first screens of values,
+                // within limits: a sequence column should not push the rest
+                // out of sight, and every column stays resizable.
+                let widest = view
+                    .rows
+                    .iter()
+                    .take(200)
+                    .filter_map(|row| row.get(index))
+                    .map(|cell| cell.chars().count())
+                    .max()
+                    .unwrap_or(0)
+                    .max(name.chars().count() + kind.len() + 2);
+                let width = (widest as f32 * 8. + 28.).clamp(70., 560.);
+                let column =
+                    Column::new(format!("c{index}"), format!("{name}  {kind}"))
+                        .width(px(width))
+                        .sortable();
+                // Numbers line up on the right, as in every other data tool.
+                if matches!(*kind, "int" | "dbl") {
+                    column.text_right()
+                } else {
+                    column
+                }
+            })
+            .collect();
+        let order = (0..view.rows.len()).collect();
+        Self {
+            view,
+            columns,
+            filter: String::new(),
+            sort: None,
+            order,
+            show_stats: false,
+            stats: Vec::new(),
+        }
+    }
+
+    fn set_filter(&mut self, filter: &str) {
+        self.filter = filter.to_string();
+        self.rearrange();
+        if self.show_stats {
+            self.stats = crate::table_stats::summarize(&self.view, &self.order);
+        }
+    }
+
+    fn toggle_stats(&mut self) {
+        self.show_stats = !self.show_stats;
+        if self.show_stats {
+            self.stats = crate::table_stats::summarize(&self.view, &self.order);
+        }
+    }
+
+    fn rearrange(&mut self) {
+        self.order = crate::table::arrange(&self.view, &self.filter, self.sort);
+    }
+
+    /// Rows on screen after filtering.
+    fn shown(&self) -> usize {
+        self.order.len()
+    }
+}
+
+fn format_filter_clause(column: &str, value: &str) -> String {
+    if value.chars().any(char::is_whitespace) {
+        let escaped = value.replace('"', "");
+        format!("{column}=\"{escaped}\"")
+    } else {
+        format!("{column}={value}")
+    }
+}
+
+impl TableDelegate for Grid {
+    fn columns_count(&self, _: &App) -> usize {
+        self.columns.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.order.len()
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        self.sort = match sort {
+            ColumnSort::Ascending => Some((col_ix, Direction::Ascending)),
+            ColumnSort::Descending => Some((col_ix, Direction::Descending)),
+            ColumnSort::Default => None,
+        };
+        self.rearrange();
+        cx.notify();
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        self.columns[col_ix].clone()
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        // A ragged row is a runtime bug, but it should cost a blank cell, not
+        // the window.
+        self.order
+            .get(row_ix)
+            .and_then(|&row| self.view.rows.get(row))
+            .and_then(|row| row.get(col_ix))
+            .cloned()
+            .unwrap_or_default()
+    }
+}

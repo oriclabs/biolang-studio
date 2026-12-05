@@ -1,0 +1,53 @@
+# multispecies.bl — Multi-Species Comparative Genomics
+# requires: network
+# Tutorial: https://biolang.dev/docs/tutorials/multispecies.html
+#
+# Run with: bl run examples/tutorials/multispecies.bl
+#
+# Note: Requires internet for Ensembl API calls. Rate-limited.
+
+# ── 1. Look Up Orthologs ─────────────────────────────────────
+
+let gene_lookups = [
+  { species: "homo_sapiens",             symbol: "TP53" },
+  { species: "mus_musculus",             symbol: "Trp53" },
+  { species: "danio_rerio",             symbol: "tp53" },
+]
+
+let orthologs = gene_lookups |> map(|entry| {
+  let gene = ensembl_symbol(entry.species, entry.symbol)
+  { species: entry.species, gene_id: gene.id, symbol: gene.symbol,
+    chromosome: gene.chromosome, start: gene.start, end: gene.end }
+})
+
+println("=== TP53 Orthologs ===")
+for orth in orthologs {
+  println(f"{orth.species}  {orth.gene_id}  {orth.symbol}")
+}
+
+# ── 2. Fetch Gene Sequences ──────────────────────────────────
+
+# Ensembl rejects a non-genomic type for a *gene* id, because a gene has many
+# transcripts and so many proteins: "37 sequences detected". Genomic sequence is
+# the unambiguous answer for a gene id; ask a transcript id for a protein.
+let sequences = orthologs |> map(|o| {
+  let seq = ensembl_sequence(o.gene_id, "genomic")
+  { name: o.species, gene: o.symbol, sequence: seq.seq }
+})
+
+for s in sequences {
+  println(f"{s.name}: {len(s.sequence)} bp")
+}
+
+# ── 3. Locus Comparison ──────────────────────────────────────
+
+let human_tp53 = ensembl_symbol("homo_sapiens", "TP53")
+let mouse_tp53 = ensembl_symbol("mus_musculus", "Trp53")
+
+println("\n=== TP53 Locus Comparison ===")
+println(f"Human:  chr{human_tp53.chromosome}:{human_tp53.start}-{human_tp53.end}")
+println(f"Mouse:  chr{mouse_tp53.chromosome}:{mouse_tp53.start}-{mouse_tp53.end}")
+println(f"Human locus size: {human_tp53.end - human_tp53.start} bp")
+println(f"Mouse locus size: {mouse_tp53.end - mouse_tp53.start} bp")
+
+println("\nMulti-species tutorial complete.")

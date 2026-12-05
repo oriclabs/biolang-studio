@@ -1,0 +1,86 @@
+# knowledge-graphs.bl — Biological Knowledge Graphs
+# Tutorial: https://biolang.dev/docs/tutorials/knowledge-graphs.html
+#
+# Run with: bl run examples/tutorials/knowledge-graphs.bl
+
+# ── 1. Create a Graph ────────────────────────────────────────
+
+let g = graph()
+
+let g = add_node(g, "TP53", {role: "tumor_suppressor", chr: "17p13.1"})
+let g = add_node(g, "MDM2", {role: "oncogene", chr: "12q15"})
+let g = add_node(g, "CDKN1A", {role: "cdk_inhibitor", chr: "6p21.2"})
+let g = add_node(g, "BAX", {role: "pro_apoptotic", chr: "19q13.33"})
+let g = add_node(g, "BCL2", {role: "anti_apoptotic", chr: "18q21.33"})
+
+println(f"Nodes: {node_count(g)}")
+
+# ── 2. Add Edges ─────────────────────────────────────────────
+
+let g = add_edge(g, "TP53", "MDM2", {score: 0.999, type: "inhibition"})
+let g = add_edge(g, "TP53", "CDKN1A", {score: 0.998, type: "activation"})
+let g = add_edge(g, "TP53", "BAX", {score: 0.992, type: "activation"})
+let g = add_edge(g, "BAX", "BCL2", {score: 0.976, type: "inhibition"})
+let g = add_edge(g, "MDM2", "CDKN1A", {score: 0.871, type: "inhibition"})
+
+println(f"Edges: {edge_count(g)}")
+
+# ── 3. Query the Graph ───────────────────────────────────────
+
+let tp53_partners = neighbors(g, "TP53")
+println(f"\nTP53 interacts with: {tp53_partners}")
+println(format("TP53 degree: {}", degree(g, "TP53")))
+println(format("BCL2 degree: {}", degree(g, "BCL2")))
+
+println(format("\nTP53-BAX edge exists: {}", has_edge(g, "TP53", "BAX")))
+println(format("BCL2-MDM2 edge exists: {}", has_edge(g, "BCL2", "MDM2")))
+
+# ── 4. Shortest Path ─────────────────────────────────────────
+
+let path = shortest_path(g, "BCL2", "MDM2")
+println(f"\nBCL2 -> MDM2 path: {path}")
+
+# ── 5. Connected Components ──────────────────────────────────
+
+let components = connected_components(g)
+println(f"\nComponents: {len(components)}")
+components |> each(|c| println(f"  {c}"))
+
+# ── 6. Subgraph Extraction ───────────────────────────────────
+
+let apoptosis_genes = ["TP53", "BAX", "BCL2"]
+let sub = subgraph(g, apoptosis_genes)
+println(f"\nApoptosis subgraph: {node_count(sub)} nodes, {edge_count(sub)} edges")
+
+# ── 7. Knockout Simulation ───────────────────────────────────
+
+let ko = remove_node(g, "TP53")
+println(f"\nAfter TP53 knockout: {node_count(ko)} nodes, {edge_count(ko)} edges")
+
+let ko_components = connected_components(ko)
+println(f"Components after knockout: {len(ko_components)}")
+ko_components |> each(|c| println(f"  {c}"))
+
+# ── 8. Extended p53 Network ──────────────────────────────────
+
+let g = add_edge(g, "CDKN1A", "CDK2", {score: 0.945, type: "inhibition"})
+let g = add_edge(g, "CDK2", "RB1", {score: 0.932, type: "phosphorylation"})
+
+println(f"\nExtended network: {node_count(g)} genes, {edge_count(g)} interactions")
+
+# Hub analysis
+# sort_by takes (collection, fn) only — named arguments do not reach builtins,
+# so descending order is expressed by reversing.
+let hubs = nodes(g) |>
+  map(|n| {gene: n, deg: degree(g, n)}) |>
+  sort_by(|r| r.deg) |>
+  reverse()
+
+println("\nDegree ranking:")
+hubs |> each(|r| println(f"  {r.gene}: {r.deg}"))
+
+# Path from cell cycle to apoptosis
+let path = shortest_path(g, "CDK2", "BCL2")
+println(f"\nCell cycle -> apoptosis: {path}")
+
+println("\nKnowledge graphs tutorial complete.")

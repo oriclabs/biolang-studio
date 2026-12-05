@@ -1,0 +1,5 @@
+# GPUI (gpui-pre 0.3) uses library APIs stabilised after the 1.92 toolchain the
+# root workspace builds with, so the studio pins its own. This file only applies
+# inside studio/.
+[toolchain]
+channel = "1.100.1"

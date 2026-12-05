@@ -1,0 +1,10 @@
+# Copy to `.cargo/config.toml` to develop against a sibling `../biolang` checkout
+# instead of fetching from GitHub.
+[patch."https://github.com/oriclabs/biolang"]
+bl-bio = { path = "../biolang/crates/bl-bio" }
+bl-core = { path = "../biolang/crates/bl-core" }
+bl-fmt = { path = "../biolang/crates/bl-fmt" }
+bl-language = { path = "../biolang/crates/bl-language" }
+bl-lexer = { path = "../biolang/crates/bl-lexer" }
+bl-parser = { path = "../biolang/crates/bl-parser" }
+bl-runtime = { path = "../biolang/crates/bl-runtime" }

@@ -1,0 +1,106 @@
+# fastq-pipeline.bl — FASTQ Quality Control Pipeline
+# Tutorial: https://biolang.dev/docs/tutorials/fastq-pipeline.html
+#
+# Run with: bl run examples/tutorials/fastq-pipeline.bl
+#
+# Note: Uses the included sample data in examples/sample-data/.
+
+# ── 1. Reading FASTQ Data ────────────────────────────────────
+
+let reads = read_fastq("examples/sample-data/reads.fq")
+
+println(f"Total reads: {len(reads)}")
+
+let first = reads[0]
+println(f"ID:       {first.id}")
+println(f"Sequence: {first.seq}")
+println(f"Quality:  {first.quality}")
+println(f"Length:   {first.length}")
+
+# ── 2. Read Statistics ────────────────────────────────────────
+
+let stats = read_stats("examples/sample-data/reads.fq")
+
+println("\n=== Read Statistics ===")
+println(f"Total reads:  {stats.total_reads}")
+println(f"Mean length:  {round(stats.length.mean, 1)}")
+println(f"Mean quality: {round(stats.quality.mean, 2)}")
+println(f"Mean GC:      {round(stats.gc_content, 4)}")
+println(f"Q20 %:        {round(stats.quality.q20_pct, 1)}")
+println(f"Q30 %:        {round(stats.quality.q30_pct, 1)}")
+
+let gc_values = map(reads, |r| gc_content(r.seq))
+println(f"GC range: {min(gc_values)} - {max(gc_values)}")
+
+# ── 3. Quality Filtering ─────────────────────────────────────
+
+# `filter_reads` and `trim_quality` are file-to-file operations — they take an
+# input path and an output path. Working on reads already in memory is just
+# `filter` and `map`, which is what the rest of this tutorial uses.
+
+fn mean_q(r) { mean(parse_qual(r.quality)) }
+
+let passed_list = reads |> filter(|r| mean_q(r) >= 20)
+println(f"\nPassed quality filter (Q>=20): {len(passed_list)} reads")
+
+let long_list = reads |> filter(|r| len(r.seq) >= 50)
+println(f"Passed length filter (>=50bp): {len(long_list)} reads")
+
+let clean = reads
+  |> filter(|r| mean_q(r) >= 20)
+  |> filter(|r| len(r.seq) >= 50)
+
+println(f"After both filters: {len(clean)} reads")
+
+# ── 4. Quality Trimming ──────────────────────────────────────
+
+# Drop leading and trailing bases below Q20, the same rule the Rosalind BFIL
+# problem uses.
+fn trim_read(r) {
+    let scores = parse_qual(r.quality)
+    let keep = range(0, len(scores)) |> filter(|i| scores[i] >= 20)
+    if len(keep) == 0 {
+        { id: r.id, seq: dna(""), quality: "" }
+    } else {
+        let start = min(keep)
+        # A record's quality string can be longer than its sequence, so clamp
+        # rather than trusting the quality index to be in range.
+        let stop = min([max(keep) + 1, len(r.seq)])
+        {
+            id: r.id,
+            # subseq() slices a sequence value directly and keeps its type;
+            # str() on DNA renders as "DNA(...)", so substr() is the wrong tool.
+            seq: subseq(r.seq, start, stop),
+            quality: substr(r.quality, start, stop - start)
+        }
+    }
+}
+
+let trimmed_list = reads |> map(trim_read)
+println(f"\nAfter trimming: {len(trimmed_list)} reads")
+
+# read_stats() reads a file in a single native pass, so it cannot describe an
+# in-memory list. Mean length over a collection is a one-liner anyway.
+fn mean_length(rs) { mean(rs |> map(|r| float(len(r.seq)))) }
+println(f"Mean length before: {round(mean_length(reads), 1)}")
+println(f"Mean length after:  {round(mean_length(trimmed_list), 1)}")
+
+# ── 5. K-mer Analysis ────────────────────────────────────────
+
+let k = 5
+let kmer_counts = kmer_count(trimmed_list, k)
+println(f"\n=== Top {k}-mers ===")
+kmer_counts |> head(10) |> println()
+
+let first_kmers = kmers(trimmed_list[0].seq, k)
+println(f"K-mers in first read: {len(first_kmers)}")
+
+# ── 6. Adapter Detection ─────────────────────────────────────
+
+# detect_adapters(), like read_stats(), scans the file itself rather than reads
+# already in memory. `read_stats` above reported the same scan under `adapters`.
+let detected = detect_adapters("examples/sample-data/reads.fq")
+println("\nDetected adapters:")
+println(detected)
+
+println("\nFASTQ pipeline tutorial complete.")

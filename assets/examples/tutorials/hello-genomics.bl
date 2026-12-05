@@ -1,0 +1,155 @@
+# hello-genomics.bl — Your First BioLang Program
+# Tutorial: https://biolang.dev/docs/tutorials/hello-genomics.html
+#
+# Run with: bl run examples/tutorials/hello-genomics.bl
+
+# ── 1. Hello, DNA ────────────────────────────────────────────
+
+let seq = dna"ATGCGATCGATCGATCG"
+println(seq)               # ATGCGATCGATCGATCG
+println(len(seq))          # 17
+println(type(seq))         # DNA
+
+# ── 2. Base Counts & GC Content ──────────────────────────────
+
+let counts = base_counts(seq)
+println(counts)
+# {A: 4, T: 4, G: 5, C: 4}
+
+let gc = gc_content(seq)
+println(gc)          # 0.5294
+println(gc * 100.0)  # 52.94
+
+let at = 1.0 - gc
+println(f"AT content: {at * 100.0}%")
+
+# ── 3. Reverse Complement ────────────────────────────────────
+
+let forward = dna"ATGCGATCG"
+let revcomp = reverse_complement(forward)
+
+println(forward)  # ATGCGATCG
+println(revcomp)  # CGATCGCAT
+
+assert reverse_complement(revcomp) == forward
+
+# ── 4. Transcription ─────────────────────────────────────────
+
+let dna_seq = dna"ATGCGATCG"
+
+let rna_seq = transcribe(dna_seq)
+println(rna_seq)          # AUGCGAUCG
+println(type(rna_seq))    # RNA
+
+let direct_rna = rna"AUGCGAUCG"
+assert rna_seq == direct_rna
+
+# ── 5. Translation ───────────────────────────────────────────
+
+let gene = dna"ATGGCTAGCAAATGA"
+
+let protein = gene
+  |> transcribe()
+  |> translate()
+
+println(protein)          # MASK*
+println(type(protein))    # Protein
+
+# ── 6. Slicing Sequences ─────────────────────────────────────
+
+let seq = dna"ATGCGATCGATCGATCG"
+
+let first_five = seq[0..5]
+println(first_five)  # ATGCG
+
+let remainder = subseq(seq, 5, len(seq))
+println(remainder)   # ATCGATCGATCG
+
+let tail = subseq(seq, len(seq) - 4, len(seq))
+println(tail)        # ATCG
+
+let codon = subseq(seq, 0, 3)
+println(codon)       # ATG
+
+# ── 7. Pattern Matching ──────────────────────────────────────
+
+let seq = dna"ATGCGATCG"
+
+let gc_class = match gc_content(seq) {
+  gc if gc > 0.6  => "high GC",
+  gc if gc > 0.4  => "medium GC",
+  _ => "low GC",
+}
+println(gc_class)  # medium GC
+
+let has_start = seq[0..3] == dna"ATG"
+println(f"Starts with ATG: {has_start}")
+
+# ── 8. Full Analysis Report ──────────────────────────────────
+
+let seq = dna"ATGGCTAGCAAATTTCCCGGGATCGATCGATCGATGA"
+
+let gc      = seq |> gc_content()
+let length  = seq |> len()
+seq |> transcribe() |> translate() |> into protein
+
+let starts = find_motif(seq, dna"ATG")
+
+println("=== Sequence Analysis Report ===")
+println(f"Length:      {length} bp")
+println(f"GC content:  {round(gc * 100.0, 2)}%")
+println(f"Protein:     {protein}")
+println(f"Protein len: {len(protein)} aa")
+println(f"ATG sites:   {starts}")
+println("")
+
+let counts = base_counts(seq)
+for base in ["A", "T", "G", "C"] {
+  let count = counts[base]
+  let bar = repeat("#", count)
+  println(f"{base}: {bar} ({count})")
+}
+
+# ── 9. Building Sequences ────────────────────────────────────
+
+let seq = dna"ATG"
+seq = concat(seq, dna"CCC")
+seq = concat(seq, dna"GGG")
+println(seq)  # ATGCCCGGG
+
+let result = dna""
+for codon in [dna"ATG", dna"GCT", dna"TAA"] {
+  result = concat(result, codon)
+}
+println(result)  # ATGGCTTAA
+
+# ── 10. Custom Functions ─────────────────────────────────────
+
+fn classify_gc(seq) {
+  let gc = gc_content(seq)
+  match gc {
+    g if g >= 0.6  => "high",
+    g if g >= 0.4  => "medium",
+    _ => "low",
+  }
+}
+
+fn summarize(seq) {
+  {
+    length:     len(seq),
+    gc_content: gc_content(seq),
+    gc_class:   classify_gc(seq),
+    has_start:  seq[0..3] == dna"ATG",
+  }
+}
+
+let sequences = [
+  dna"ATGCCCGGGAAATTT",
+  dna"GGCGCGCGCGCGCGC",
+  dna"AAATTTAAATTTAAAT",
+]
+
+for seq in sequences {
+  let info = summarize(seq)
+  println(f"{seq[0..6]}... => GC: {info.gc_class}, len: {info.length}")
+}

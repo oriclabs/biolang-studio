@@ -1,0 +1,120 @@
+# protein-analysis.bl — Protein Analysis
+# requires: network
+# Tutorial: https://biolang.dev/docs/tutorials/protein-analysis.html
+#
+# Run with: bl run examples/tutorials/protein-analysis.bl
+#
+# Note: This tutorial queries UniProt and PDB APIs. An internet
+# connection is required. Some API calls may be rate-limited.
+
+# ── 1. Fetch Protein from UniProt ────────────────────────────
+
+let entry = uniprot_entry("P04637")
+
+println(f"Accession:   {entry.accession}")
+println(f"Name:        {entry.name}")
+println(f"Organism:    {entry.organism}")
+println(f"Length:      {entry.sequence_length} aa")
+println(f"Genes:       {entry.gene_names}")
+
+# Get the FASTA sequence
+let fasta = uniprot_fasta("P04637")
+let raw_seq = fasta |> split("\n") |> drop(1) |> join("")
+let seq = protein(raw_seq)
+println(f"Sequence type: {typeof(seq)}")
+println(f"Length:        {seq_len(seq)} aa")
+
+# ── 2. Amino Acid Composition ────────────────────────────────
+
+let residues = kmers(seq, 1)
+let total = len(residues)
+let aa_types = unique(residues)
+
+aa_types |> map(|aa| {
+  let n = residues |> count_if(|r| r == aa)
+  { amino_acid: aa, count: n, pct: n * 100.0 / total }
+}) |> sort_by(|a, b| b.count - a.count) |> into sorted
+
+println("\n=== Amino Acid Composition ===")
+for item in sorted |> take(10) {
+  println(f"  {item.amino_acid}: {item.count} ({round(item.pct, 1)}%)")
+}
+
+# Property classes
+let charged_aa = ["D", "E", "K", "R", "H"]
+let polar_aa   = ["S", "T", "N", "Q", "Y", "C"]
+let hydro_aa   = ["A", "V", "I", "L", "M", "F", "W", "P"]
+
+let charged = residues |> count_if(|r| any(charged_aa, |a| a == r))
+let polar   = residues |> count_if(|r| any(polar_aa, |a| a == r))
+let hydro   = residues |> count_if(|r| any(hydro_aa, |a| a == r))
+
+println(f"\nCharged:     {charged} ({round(charged * 100.0 / total, 1)}%)")
+println(f"Polar:       {polar} ({round(polar * 100.0 / total, 1)}%)")
+println(f"Hydrophobic: {hydro} ({round(hydro * 100.0 / total, 1)}%)")
+
+# ── 3. Motif Scanning ────────────────────────────────────────
+
+let phospho = find_motif(seq, "[ST]P")
+println(f"\nPhosphorylation sites (SP/TP): {len(phospho)}")
+for pos in phospho |> take(5) {
+  let motif_seq = subseq(seq, pos, 2)
+  println(f"  Position {pos}: {motif_seq}")
+}
+
+let cys_positions = find_motif(seq, "C")
+println(f"\nCysteine residues: {len(cys_positions)}")
+
+# ── 4. UniProt Features ──────────────────────────────────────
+
+let features = uniprot_features("P04637")
+println(f"\nTotal features: {len(features)}")
+
+let domains = features |> filter(|f| f.type == "Domain")
+println("\n=== Annotated Domains ===")
+for d in domains {
+  println(f"  {d.description}: {d.location}")
+}
+
+features |> map(|f| f.type) |> unique() |> into feature_types
+println(f"\nFeature types: {feature_types}")
+
+# ── 5. GO Annotations ────────────────────────────────────────
+
+let go_terms = uniprot_go("P04637")
+println(f"\nGO terms: {len(go_terms)}")
+
+# GO records carry `aspect` as a single letter: F molecular function,
+# P biological process, C cellular component.
+let mol_func = go_terms |> filter(|t| t.aspect == "F")
+println(f"Molecular functions: {len(mol_func)}")
+for mf in mol_func |> take(5) {
+  println(f"  {mf.id}: {mf.term}")
+}
+
+# ── 6. PDB Structure ─────────────────────────────────────────
+
+let pdb = pdb_entry("1TUP")
+
+println(f"\n=== PDB Structure ===")
+println(f"ID:         {pdb.id}")
+println(f"Title:      {pdb.title}")
+println(f"Resolution: {pdb.resolution} A")
+println(f"Method:     {pdb.method}")
+
+# ── 7. K-mer Analysis ────────────────────────────────────────
+
+let dipeptides = kmers(seq, 2)
+let dp_types = unique(dipeptides)
+
+dp_types |> map(|dp| {
+  let n = dipeptides |> count_if(|d| d == dp)
+  { dipeptide: dp, count: n }
+}) |> sort_by(|a, b| b.count - a.count) |> into dp_counts
+
+println("\n=== Top 10 Dipeptides ===")
+for item in dp_counts |> take(10) {
+  println(f"  {item.dipeptide}: {item.count}")
+}
+
+println("\nProtein analysis tutorial complete.")

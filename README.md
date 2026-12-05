@@ -1,0 +1,63 @@
+# BioLang Studio
+
+A native desktop workbench for [BioLang](https://github.com/oriclabs/biolang),
+built on [GPUI](https://gpui-kit.com).
+
+The interpreter is embedded in-process. A session keeps its variables between
+runs, so the inspector shows them and the REPL continues from a script's state.
+
+## Run
+
+```
+cargo run -- path/to/project      # or files to open, or nothing
+cargo run -- --run script.bl      # open a script and run it
+```
+
+`rust-toolchain.toml` pins Rust 1.100.1, which GPUI needs.
+
+### Local development against a sibling `biolang` checkout
+
+`Cargo.toml` pulls `bl-*` crates from `https://github.com/oriclabs/biolang`.
+To build against an unpushed local `../biolang` checkout instead, copy
+`.cargo/config.toml.example` to `.cargo/config.toml` (gitignored). To refresh
+embedded examples and builtin metadata from `../biolang`, run
+`./scripts/sync-assets.ps1`.
+
+## Keys
+
+On macOS, use `Cmd` in place of `Ctrl` (except `Ctrl+Space` for completions).
+
+| Key | Action |
+| --- | --- |
+| F5 | Run the script |
+| Ctrl+Enter | Run the selection, or the statement under the cursor, and move to the next |
+| Shift+F5 | Stop the run |
+| Enter in the REPL line | Evaluate in the same session |
+| Shift+Alt+F | Format document |
+| Ctrl+S / Ctrl+O / Ctrl+Shift+O / Ctrl+N | Save / open file / open folder / new file |
+| Ctrl+W | Close the tab |
+| Ctrl+Space | Show completions |
+| Up / Down in the REPL line | Earlier / later commands (saved between launches) |
+| Ctrl+L | Clear console |
+
+Light, dark, or system theme is under View and is remembered.
+
+## Layout
+
+- `src/session.rs`: the interpreter thread and the view data it sends the UI.
+- `src/app.rs`: the window.
+- `src/highlight.rs`: syntax colouring.
+- `src/select.rs`: what Ctrl+Enter runs.
+- `src/viewer.rs`, `src/table.rs`, `src/table_stats.rs`: reading tabular, sequence, alignment, and signal files (CSV/TSV, BED, GFF/GTF, VCF, FASTA, FASTQ, SAM, BAM, bigWig, plus `.gz`/`.bgz`), structured/genomic table filtering, and live column statistics with sparkline histograms.
+- `src/pipe_xray.rs`: per-stage `|>` row counts, retention, timings, and click-to-jump tracing.
+- `src/plot_export.rs`: PNG export of plots.
+- `src/complete.rs`: what autocomplete offers.
+- `src/history.rs`: REPL command history.
+- `src/library.rs`: embedded examples and the builtin reference.
+- `src/files.rs`, `src/settings.rs`: file listing, saved theme and sidebar tab.
+
+## Not here yet
+
+See `ROADMAP.md`. In short: notebooks (`.bln`), embedded terminal, Git panel,
+and multi-track genome viewer. Stopping a run works between statements and
+calls, so one long-running builtin finishes first.

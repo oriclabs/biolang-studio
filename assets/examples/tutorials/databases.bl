@@ -1,0 +1,133 @@
+# databases.bl — Querying Biological Databases
+# requires: network
+# Tutorial: https://biolang.dev/docs/tutorials/databases.html
+#
+# Run with: bl run examples/tutorials/databases.bl
+#
+# Note: Requires an internet connection. API calls to NCBI, Ensembl,
+# UniProt, KEGG, and PDB are made. Nothing here throttles for you: NCBI
+# allows 3 requests per second without a key, so the script pauses between
+# NCBI calls. Set the NCBI_API_KEY env var for a higher limit.
+
+# ── 1. NCBI Gene Search ─────────────────────────────────────
+
+# ncbi_gene returns a summary record when the symbol matches exactly one
+# gene, and a list of IDs otherwise ("MYC" matches three records).
+let gene = ncbi_gene("TP53")
+println(f"Gene ID:     {gene.id}")
+println(f"Symbol:      {gene.symbol}")
+println(f"Name:        {gene.name}")
+println(f"Organism:    {gene.organism}")
+println(f"Chromosome:  {gene.chromosome}")
+sleep(500)
+
+# The query is sent as written, so use Entrez field tags: plain words such
+# as "BRCA1 human" are free text and return unrelated genes.
+let ids = ncbi_search("gene", "BRCA1[sym] AND primates[orgn]", 5)
+println("")
+println(f"Found {len(ids)} gene IDs for BRCA1 in primates")
+sleep(500)
+
+let summaries = ncbi_summary(ids, "gene")
+for s in summaries {
+  println(f"  {s.uid}: {s.name} ({s.organism.scientificname})")
+}
+sleep(500)
+
+# ── 2. NCBI Sequences & PubMed ──────────────────────────────
+
+let fasta = ncbi_sequence("NM_000546.6")
+println("")
+println(f"FASTA (first 100 chars): {fasta[0..100]}...")
+sleep(500)
+
+let pmids = ncbi_pubmed("TP53 mutation cancer", 5)
+println("")
+println(f"PubMed IDs: {pmids}")
+sleep(500)
+
+# ── 3. Ensembl ───────────────────────────────────────────────
+
+let ens_gene = ensembl_symbol("human", "TP53")
+println("")
+println(f"Ensembl ID:  {ens_gene.id}")
+println(f"Symbol:      {ens_gene.symbol}")
+println(f"Biotype:     {ens_gene.biotype}")
+println(f"Location:    {ens_gene.chromosome}:{ens_gene.start}-{ens_gene.end}")
+
+# Variant Effect Prediction
+let results = ensembl_vep("17:g.7675088C>T")
+for r in results {
+  println("")
+  println(f"VEP: {r.allele_string}")
+  println(f"Most severe: {r.most_severe_consequence}")
+}
+
+# ── 4. UniProt ───────────────────────────────────────────────
+
+let p53 = uniprot_entry("P04637")
+println("")
+println(f"UniProt:   {p53.name}")
+println(f"Accession: {p53.accession}")
+println(f"Length:    {p53.sequence_length} aa")
+
+let features = uniprot_features("P04637")
+println(f"Features:  {len(features)}")
+
+let go_terms = uniprot_go("P04637")
+println(f"GO terms:  {len(go_terms)}")
+
+# ── 5. KEGG ──────────────────────────────────────────────────
+
+let pathways = kegg_find("pathway", "p53 signaling")
+println("")
+for p in pathways {
+  println(f"{p.id}: {p.description}")
+}
+
+let tp53_pathways = kegg_link("pathway", "hsa:7157")
+println(f"TP53 participates in {len(tp53_pathways)} pathways")
+
+# ── 6. PDB ───────────────────────────────────────────────────
+
+let pdb_ids = pdb_search("TP53")
+println("")
+println(f"Found {len(pdb_ids)} PDB structures for TP53")
+
+let entry = pdb_entry("1TUP")
+println(f"PDB: {entry.id} — {entry.title}")
+println(f"Method: {entry.method}, Resolution: {entry.resolution}")
+
+# ── 7. Multi-Database Gene Report ────────────────────────────
+
+fn gene_report(symbol) {
+  let divider = str_repeat("=", 50)
+  println("")
+  println(divider)
+  println(f"Report for {symbol}")
+  println(divider)
+
+  let ncbi = ncbi_gene(symbol)
+  println(f"NCBI Gene ID: {ncbi.id}")
+  println(f"Name:         {ncbi.name}")
+
+  let ens = ensembl_symbol("human", symbol)
+  println(f"Ensembl ID:   {ens.id}")
+  println(f"Location:     {ens.chromosome}:{ens.start}-{ens.end}")
+
+  let up_results = uniprot_search(f"gene:{symbol} AND organism_id:9606 AND reviewed:true", 1)
+  if len(up_results) > 0 {
+    println(f"UniProt:      {up_results[0].accession} ({up_results[0].sequence_length} aa)")
+  }
+
+  let kegg_paths = kegg_link("pathway", f"hsa:{ncbi.id}")
+  println(f"KEGG pathways:  {len(kegg_paths)}")
+
+  let structures = pdb_search(symbol)
+  println(f"PDB structures: {len(structures)}")
+}
+
+gene_report("TP53")
+
+println("")
+println("Databases tutorial complete.")
