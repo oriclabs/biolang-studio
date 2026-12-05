@@ -12,6 +12,7 @@ pub mod highlight;
 pub mod history;
 pub mod library;
 pub mod notebook;
+pub mod offsets;
 pub mod palette;
 pub mod pipe_xray;
 pub mod plot_export;

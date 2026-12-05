@@ -169,6 +169,10 @@ pub struct Studio {
     search_input: Entity<InputState>,
     search_case: bool,
     search_results: crate::search::SearchResults,
+    /// Monotonic generation counters to drop stale background completions.
+    search_gen: u64,
+    git_gen: u64,
+    genome_gen: u64,
     palette_open: bool,
     palette_input: Entity<InputState>,
     palette_selected: usize,
@@ -653,6 +657,9 @@ impl Studio {
             search_input,
             search_case: false,
             search_results: crate::search::SearchResults::default(),
+            search_gen: 0,
+            git_gen: 0,
+            genome_gen: 0,
             palette_open: false,
             palette_input,
             palette_selected: 0,
@@ -1703,7 +1710,7 @@ impl Studio {
         }
         self.expanded.clear();
         self.entries = files::list(&root, &self.expanded);
-        self.git_status = crate::git_panel::status(&root);
+        self.git_status = crate::git_panel::GitStatus::default();
         self.git_selected = None;
         self.git_diff.clear();
         self.term_cwd = root.clone();
@@ -1711,6 +1718,7 @@ impl Studio {
         *self.known_workspace.borrow_mut() = Some(root.clone());
         self.workspace = Some(root);
         self.persist_workspace();
+        self.git_refresh(cx);
         cx.notify();
     }
 
@@ -1744,14 +1752,11 @@ impl Studio {
         cx.notify();
     }
 
-    fn refresh_entries(&mut self) {
+    fn refresh_entries(&mut self, cx: &mut Context<Self>) {
         if let Some(root) = &self.workspace {
             self.entries = files::list(root, &self.expanded);
-            self.git_status = crate::git_panel::status(root);
-            if let Some((path, staged)) = &self.git_selected {
-                self.git_diff = crate::git_panel::diff(root, path, *staged);
-            }
         }
+        self.git_refresh(cx);
     }
 
     fn find_in_files(&mut self, _: &FindInFiles, window: &mut Window, cx: &mut Context<Self>) {
@@ -1766,24 +1771,45 @@ impl Studio {
     }
 
     fn run_workspace_search(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = &self.workspace else {
+        let Some(root) = self.workspace.clone() else {
             self.status = "Open a folder before searching workspace files".into();
             cx.notify();
             return;
         };
         let query = self.search_input.read(cx).value().to_string();
-        self.search_results = crate::search::find_in_files(root, &query, self.search_case);
-        self.status = if query.trim().is_empty() {
-            "Ready".into()
-        } else {
-            format!(
-                "{} matches across {} files",
-                self.search_results.matches.len(),
-                self.search_results.files_searched
-            )
-            .into()
-        };
+        if query.trim().is_empty() {
+            self.search_gen += 1;
+            self.search_results = crate::search::SearchResults::default();
+            self.status = "Ready".into();
+            cx.notify();
+            return;
+        }
+        self.search_gen += 1;
+        let gen = self.search_gen;
+        let case_sensitive = self.search_case;
+        self.status = format!("Searching for \"{}\"…", query.trim()).into();
         cx.notify();
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::search::find_in_files(&root, &query, case_sensitive) });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.search_gen != gen {
+                    return;
+                }
+                this.status = format!(
+                    "{} matches across {} files",
+                    results.matches.len(),
+                    results.files_searched
+                )
+                .into();
+                this.search_results = results;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_search_match(
@@ -1828,23 +1854,62 @@ impl Studio {
     }
 
     fn git_refresh(&mut self, cx: &mut Context<Self>) {
-        if let Some(root) = &self.workspace {
-            self.git_status = crate::git_panel::status(root);
-            if let Some((path, staged)) = &self.git_selected {
-                self.git_diff = crate::git_panel::diff(root, path, *staged);
-            }
-        } else {
+        let Some(root) = self.workspace.clone() else {
+            self.git_gen += 1;
             self.git_status = crate::git_panel::GitStatus::default();
             self.git_diff.clear();
-        }
-        cx.notify();
+            cx.notify();
+            return;
+        };
+        self.git_gen += 1;
+        let gen = self.git_gen;
+        let selected = self.git_selected.clone();
+        let task = cx.background_executor().spawn(async move {
+            let status = crate::git_panel::status(&root);
+            let diff = selected
+                .as_ref()
+                .map(|(path, staged)| crate::git_panel::diff(&root, path, *staged));
+            (status, diff)
+        });
+        cx.spawn(async move |this, cx| {
+            let (status, diff) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.git_gen != gen {
+                    return;
+                }
+                this.git_status = status;
+                if let Some(diff) = diff {
+                    this.git_diff = diff;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn git_select(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
-        if let Some(root) = &self.workspace {
-            self.git_diff = crate::git_panel::diff(root, &path, staged);
-        }
-        self.git_selected = Some((path, staged));
+        self.git_selected = Some((path.clone(), staged));
+        let Some(root) = self.workspace.clone() else {
+            self.git_diff.clear();
+            cx.notify();
+            return;
+        };
+        self.git_gen += 1;
+        let gen = self.git_gen;
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::git_panel::diff(&root, &path, staged) });
+        cx.spawn(async move |this, cx| {
+            let diff = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.git_gen != gen {
+                    return;
+                }
+                this.git_diff = diff;
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1852,33 +1917,52 @@ impl Studio {
         let Some(root) = self.workspace.clone() else {
             return;
         };
-        let result = if currently_staged {
-            crate::git_panel::unstage(&root, path)
-        } else {
-            crate::git_panel::stage(&root, path)
-        };
-        match result {
-            Ok(()) => {
-                self.status = format!(
-                    "{} {path}",
-                    if currently_staged { "Unstaged" } else { "Staged" }
-                )
-                .into();
+        let path = path.to_string();
+        let label_path = path.clone();
+        let task = cx.background_executor().spawn(async move {
+            if currently_staged {
+                crate::git_panel::unstage(&root, &path)
+            } else {
+                crate::git_panel::stage(&root, &path)
             }
-            Err(error) => self.status = format!("Git: {error}").into(),
-        }
-        self.git_refresh(cx);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.status = format!(
+                            "{} {label_path}",
+                            if currently_staged { "Unstaged" } else { "Staged" }
+                        )
+                        .into();
+                    }
+                    Err(error) => this.status = format!("Git: {error}").into(),
+                }
+                this.git_refresh(cx);
+            });
+        })
+        .detach();
     }
 
     fn git_stage_all(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.workspace.clone() else {
             return;
         };
-        match crate::git_panel::stage_all(&root) {
-            Ok(()) => self.status = "Staged all changes".into(),
-            Err(error) => self.status = format!("Git: {error}").into(),
-        }
-        self.git_refresh(cx);
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::git_panel::stage_all(&root) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.status = "Staged all changes".into(),
+                    Err(error) => this.status = format!("Git: {error}").into(),
+                }
+                this.git_refresh(cx);
+            });
+        })
+        .detach();
     }
 
     fn git_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1886,17 +1970,26 @@ impl Studio {
             return;
         };
         let message = self.git_commit_input.read(cx).value().to_string();
-        match crate::git_panel::commit(&root, &message) {
-            Ok(_) => {
-                self.git_commit_input
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                self.git_selected = None;
-                self.git_diff.clear();
-                self.status = "Committed changes".into();
-            }
-            Err(error) => self.status = format!("Git commit: {error}").into(),
-        }
-        self.git_refresh(cx);
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::git_panel::commit(&root, &message) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(_) => {
+                        this.git_commit_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        this.git_selected = None;
+                        this.git_diff.clear();
+                        this.status = "Committed changes".into();
+                    }
+                    Err(error) => this.status = format!("Git commit: {error}").into(),
+                }
+                this.git_refresh(cx);
+            });
+        })
+        .detach();
     }
 
     fn click_entry(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
@@ -1904,7 +1997,7 @@ impl Studio {
             if !self.expanded.remove(&entry.path) {
                 self.expanded.insert(entry.path.clone());
             }
-            self.refresh_entries();
+            self.refresh_entries(cx);
             cx.notify();
         } else {
             self.open_path(&entry.path, false, window, cx);
@@ -2056,9 +2149,10 @@ impl Studio {
             };
             diagnostics.reset(&text);
             for problem in bl_language::diagnose(&source) {
-                // The service counts columns in characters; the editor wants
-                // UTF-16 units, so positions are worked out from the offsets.
-                let range = position_of(&source, problem.start)..position_of(&source, problem.end);
+                // Lexer/parser spans are character offsets; convert via the
+                // shared char-to-UTF-16 helper so non-ASCII text never panics.
+                let range = crate::offsets::position_of_char(&source, problem.start)
+                    ..crate::offsets::position_of_char(&source, problem.end);
                 diagnostics.push(
                     Diagnostic::new(range, problem.message)
                         .with_severity(DiagnosticSeverity::Error)
@@ -2066,7 +2160,8 @@ impl Studio {
                 );
             }
             for warn in crate::editor_lsp::semantic_warnings(&source) {
-                let range = position_of(&source, warn.start)..position_of(&source, warn.end);
+                let range = crate::offsets::position_of_char(&source, warn.start)
+                    ..crate::offsets::position_of_char(&source, warn.end);
                 diagnostics.push(
                     Diagnostic::new(range, warn.message)
                         .with_severity(DiagnosticSeverity::Warning)
@@ -2361,16 +2456,10 @@ impl Studio {
             self.genome_add_track(doc_id, path, format, window, cx);
             return;
         }
-        let region = crate::genome::detect_initial_region(&path, format)
-            .unwrap_or_else(|| crate::genome::Region::new("chr1", 1, 50_000));
-        let tracks = match crate::genome::load_track(&path, format, &region) {
-            Ok(track) => vec![track],
-            Err(error) => {
-                self.status = format!("Cannot load track: {error}").into();
-                Vec::new()
-            }
-        };
-        self.create_genome_tab(region, tracks, window, cx);
+        let default_region = crate::genome::Region::new("chr1", 1, 50_000);
+        self.create_genome_tab(default_region, Vec::new(), window, cx);
+        let doc_id = self.docs[self.active].id;
+        self.genome_add_track(doc_id, path, format, window, cx);
     }
 
     fn create_genome_tab(
@@ -2470,30 +2559,49 @@ impl Studio {
             cx.notify();
             return;
         }
-        let region = if was_empty {
-            crate::genome::detect_initial_region(&path, format).unwrap_or(existing_region)
-        } else {
-            existing_region
-        };
-        match crate::genome::load_track(&path, format, &region) {
-            Ok(track) => {
-                let name = track.name.clone();
-                if let DocKind::Genome(g) = &mut self.docs[idx].kind {
-                    if was_empty {
-                        g.region = region.clone();
-                        let text = region.format();
-                        g.region_input
-                            .update(cx, |input, cx| input.set_value(text, window, cx));
-                    }
-                    g.tracks.push(track);
-                }
-                self.status = format!("Added track {name}").into();
-            }
-            Err(error) => {
-                self.status = format!("Cannot load {}: {error}", file_name(&path)).into();
-            }
-        }
+        let display_name = file_name(&path);
+        self.status = format!("Loading track {display_name}…").into();
         cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            let region = if was_empty {
+                crate::genome::detect_initial_region(&path, format).unwrap_or(existing_region)
+            } else {
+                existing_region
+            };
+            let track = crate::genome::load_track(&path, format, &region);
+            (region, track)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (region, result) = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(idx) = this.doc_index(doc_id) else {
+                    return;
+                };
+                match result {
+                    Ok(track) => {
+                        let name = track.name.clone();
+                        if let DocKind::Genome(g) = &mut this.docs[idx].kind {
+                            if !g.tracks.iter().any(|t| t.path == track.path) {
+                                if was_empty && g.tracks.is_empty() {
+                                    g.region = region.clone();
+                                    let text = region.format();
+                                    g.region_input
+                                        .update(cx, |input, cx| input.set_value(text, window, cx));
+                                }
+                                g.tracks.push(track);
+                            }
+                        }
+                        this.status = format!("Added track {name}").into();
+                    }
+                    Err(error) => {
+                        this.status = format!("Cannot load {display_name}: {error}").into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn genome_remove_track(&mut self, doc_id: usize, track_index: usize, cx: &mut Context<Self>) {
@@ -2544,26 +2652,54 @@ impl Studio {
             DocKind::Genome(g) => g.tracks.iter().map(|t| (t.path.clone(), t.format)).collect(),
             _ => return,
         };
-        let mut reloaded = Vec::with_capacity(specs.len());
-        let mut last_err = None;
-        for (path, format) in specs {
-            match crate::genome::load_track(&path, format, &region) {
-                Ok(track) => reloaded.push(track),
-                Err(error) => last_err = Some(error),
-            }
-        }
+        self.genome_gen += 1;
+        let gen = self.genome_gen;
         let formatted = region.format();
         if let DocKind::Genome(g) = &mut self.docs[idx].kind {
-            g.region = region;
-            g.tracks = reloaded;
+            g.region = region.clone();
             g.region_input
                 .update(cx, |input, cx| input.set_value(formatted.clone(), window, cx));
         }
-        self.status = match last_err {
-            Some(error) => format!("{formatted} (error: {error})").into(),
-            None => format!("Viewing {formatted}").into(),
-        };
+        if specs.is_empty() {
+            self.status = format!("Viewing {formatted}").into();
+            cx.notify();
+            return;
+        }
+        self.status = format!("Loading {formatted}…").into();
         cx.notify();
+
+        let region_bg = region.clone();
+        let task = cx.background_executor().spawn(async move {
+            let mut reloaded = Vec::with_capacity(specs.len());
+            let mut last_err = None;
+            for (path, format) in specs {
+                match crate::genome::load_track(&path, format, &region_bg) {
+                    Ok(track) => reloaded.push(track),
+                    Err(error) => last_err = Some(error),
+                }
+            }
+            (reloaded, last_err)
+        });
+        cx.spawn(async move |this, cx| {
+            let (reloaded, last_err) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.genome_gen != gen {
+                    return;
+                }
+                if let Some(idx) = this.doc_index(doc_id) {
+                    if let DocKind::Genome(g) = &mut this.docs[idx].kind {
+                        g.region = region;
+                        g.tracks = reloaded;
+                    }
+                }
+                this.status = match last_err {
+                    Some(error) => format!("{formatted} (error: {error})").into(),
+                    None => format!("Viewing {formatted}").into(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // ---- notebooks -------------------------------------------------------
@@ -3006,25 +3142,48 @@ impl Studio {
         }
 
         if let Some(format) = format {
-            match viewer::load(path, format) {
-                Ok(loaded) => {
-                    let pane = Self::table_pane(Arc::new(loaded.view), window, cx);
-                    self.push_doc(
-                        Some(path.to_path_buf()),
-                        &name,
-                        DocKind::Table {
-                            format: Some(format),
-                            pane,
-                            offset: loaded.offset,
-                            truncated: loaded.truncated,
-                        },
-                    );
-                    self.persist_workspace();
-                    self.status = format!("Viewing {name}").into();
-                }
-                Err(error) => self.status = format!("{name}: {error}").into(),
-            }
+            let path_buf = path.to_path_buf();
+            let path_bg = path_buf.clone();
+            let name_done = name.clone();
+            self.status = format!("Loading {name}…").into();
             cx.notify();
+            let task = cx
+                .background_executor()
+                .spawn(async move { viewer::load(&path_bg, format) });
+            cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    match result {
+                        Ok(loaded) => {
+                            if let Some(index) = this.docs.iter().position(|doc| {
+                                doc.path.as_deref() == Some(path_buf.as_path())
+                                    && doc.editor().is_none()
+                            }) {
+                                this.activate(index, cx);
+                                this.status = format!("Viewing {name_done}").into();
+                                cx.notify();
+                                return;
+                            }
+                            let pane = Self::table_pane(Arc::new(loaded.view), window, cx);
+                            this.push_doc(
+                                Some(path_buf),
+                                &name_done,
+                                DocKind::Table {
+                                    format: Some(format),
+                                    pane,
+                                    offset: loaded.offset,
+                                    truncated: loaded.truncated,
+                                },
+                            );
+                            this.persist_workspace();
+                            this.status = format!("Viewing {name_done}").into();
+                        }
+                        Err(error) => this.status = format!("{name_done}: {error}").into(),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
             return;
         }
 
@@ -3299,7 +3458,7 @@ impl Studio {
             if let Ok(Ok(Some(path))) = picked.await {
                 let _ = this.update(cx, |this, cx| {
                     this.write_doc(id, &path, cx);
-                    this.refresh_entries();
+                    this.refresh_entries(cx);
                 });
             }
         })
@@ -3491,18 +3650,23 @@ impl Studio {
             let Ok(Ok(Some(path))) = picked.await else {
                 return;
             };
-            let result = crate::table::export_delimited(&view, &order, &path);
+            let path_bg = path.clone();
+            let row_count = order.len();
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::table::export_delimited(&view, &order, &path_bg) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.status = match result {
                     Ok(()) => format!(
                         "Exported {} rows to {}",
-                        group_thousands(order.len()),
+                        group_thousands(row_count),
                         file_name(&path)
                     ),
                     Err(error) => format!("Cannot export {}: {error}", file_name(&path)),
                 }
                 .into();
-                this.refresh_entries();
+                this.refresh_entries(cx);
                 cx.notify();
             });
         })
@@ -3532,24 +3696,38 @@ impl Studio {
         let format = *format;
         let keep_stats = pane.state.read(cx).delegate().show_stats;
         let name = file_name(&path);
-        match viewer::load_page(&path, format, new_offset, viewer::MAX_ROWS) {
-            Ok(loaded) => {
-                let pane = Self::table_pane(Arc::new(loaded.view), window, cx);
-                if keep_stats {
-                    pane.state
-                        .update(cx, |state, _| state.delegate_mut().toggle_stats());
-                }
-                self.docs[index].kind = DocKind::Table {
-                    format: Some(format),
-                    pane,
-                    offset: loaded.offset,
-                    truncated: loaded.truncated,
-                };
-                self.status = format!("Viewing {name}").into();
-            }
-            Err(error) => self.status = format!("{name}: {error}").into(),
-        }
+        self.status = format!("Loading page of {name}…").into();
         cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { viewer::load_page(&path, format, new_offset, viewer::MAX_ROWS) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(index) = this.doc_index(id) else {
+                    return;
+                };
+                match result {
+                    Ok(loaded) => {
+                        let pane = Self::table_pane(Arc::new(loaded.view), window, cx);
+                        if keep_stats {
+                            pane.state
+                                .update(cx, |state, _| state.delegate_mut().toggle_stats());
+                        }
+                        this.docs[index].kind = DocKind::Table {
+                            format: Some(format),
+                            pane,
+                            offset: loaded.offset,
+                            truncated: loaded.truncated,
+                        };
+                        this.status = format!("Viewing {name}").into();
+                    }
+                    Err(error) => this.status = format!("{name}: {error}").into(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Show a session variable: evaluate its name, as typing it would.
@@ -3658,7 +3836,7 @@ impl Studio {
                     Err(error) => format!("Cannot save {}: {error}", file_name(&path)),
                 }
                 .into();
-                this.refresh_entries();
+                this.refresh_entries(cx);
                 cx.notify();
             });
         })
@@ -6017,9 +6195,9 @@ impl Studio {
             BottomTab::Terminal => 1,
         };
         let term_label = if self.term_running {
-            "Terminal •"
+            "Run Command •"
         } else {
-            "Terminal"
+            "Run Command"
         };
         let body = match self.bottom_tab {
             BottomTab::Console => self.render_console(cx).into_any_element(),
@@ -7497,16 +7675,10 @@ fn table_caption(view: &TableView, shown: usize) -> String {
     caption
 }
 
-/// The editor position of byte `offset` in `source`. Columns count UTF-16
-/// units, which is what the editor's positions use.
+/// The editor position of UTF-8 byte `offset` in `source` (safe even if
+/// `offset` falls mid-character). Columns count UTF-16 code units.
 fn position_of(source: &str, offset: usize) -> Position {
-    let before = &source[..offset.min(source.len())];
-    let line = before.matches('\n').count();
-    let column = before
-        .rsplit('\n')
-        .next()
-        .map_or(0, |tail| tail.encode_utf16().count());
-    Position::new(line as u32, column as u32)
+    crate::offsets::position_of_byte(source, offset)
 }
 
 fn file_name(path: &Path) -> String {

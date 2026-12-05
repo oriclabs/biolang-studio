@@ -59,12 +59,60 @@ impl Terminal {
         let _ = self.commands.send(TermCommand::Run { command, cwd });
     }
 
-    /// Kill the currently running command, if any.
+    /// Kill the currently running command and its child process tree, if any.
     pub fn kill(&self) {
         if let Ok(mut guard) = self.active_child.lock() {
             if let Some(child) = guard.as_mut() {
+                kill_process_tree(child.id());
                 let _ = child.kill();
             }
+        }
+    }
+}
+
+/// Terminate the shell AND any subprocesses it spawned so tools like `samtools`
+/// or `python` do not stay alive after Kill is clicked.
+fn kill_process_tree(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new("pkill")
+            .args(["-KILL", "-P", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Stream lines from any byte reader using lossy UTF-8 decoding so a non-UTF-8
+/// byte never aborts reading or stalls a running command.
+fn stream_lossy_lines<R: std::io::Read>(reader: R, mut on_line: impl FnMut(String)) {
+    let mut buf_reader = BufReader::new(reader);
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        match buf_reader.read_until(b'\n', &mut bytes) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+                    bytes.pop();
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                on_line(strip_ansi(&text));
+            }
+            Err(_) => break,
         }
     }
 }
@@ -201,22 +249,18 @@ fn worker(
         let out_tx = events.clone();
         let out_handle = std::thread::spawn(move || {
             if let Some(pipe) = stdout {
-                let reader = BufReader::new(pipe);
-                for line in reader.lines().map_while(Result::ok) {
-                    let clean = strip_ansi(&line);
+                stream_lossy_lines(pipe, |clean| {
                     let _ = out_tx.unbounded_send(TermEvent::Stdout(format!("{clean}\n")));
-                }
+                });
             }
         });
 
         let err_tx = events.clone();
         let err_handle = std::thread::spawn(move || {
             if let Some(pipe) = stderr {
-                let reader = BufReader::new(pipe);
-                for line in reader.lines().map_while(Result::ok) {
-                    let clean = strip_ansi(&line);
+                stream_lossy_lines(pipe, |clean| {
                     let _ = err_tx.unbounded_send(TermEvent::Stderr(format!("{clean}\n")));
-                }
+                });
             }
         });
 
@@ -299,5 +343,15 @@ mod tests {
             stdout.contains("biolang_term_ok"),
             "unexpected stdout: {stdout:?}"
         );
+    }
+
+    #[test]
+    fn lossy_reader_continues_past_non_utf8_bytes() {
+        let raw: &[u8] = b"line one \xff\xfe bad\r\nline two ok\n";
+        let mut lines = Vec::new();
+        stream_lossy_lines(raw, |line| lines.push(line));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("line one "));
+        assert_eq!(lines[1], "line two ok");
     }
 }

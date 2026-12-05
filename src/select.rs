@@ -25,7 +25,7 @@ pub struct Step {
 /// On a blank or comment line this is the next statement below, so stepping
 /// does not stall on the gaps between statements.
 pub fn step_at(source: &str, cursor: usize) -> Step {
-    let cursor = cursor.min(source.len());
+    let cursor = crate::offsets::floor_char_boundary(source, cursor);
     match statement_spans(source) {
         Some(spans) => {
             let line_start = source[..cursor].rfind('\n').map_or(0, |newline| newline + 1);
@@ -73,7 +73,13 @@ fn statement_spans(source: &str) -> Option<Vec<Range<usize>>> {
             .program
             .stmts
             .iter()
-            .map(|statement| statement.span.start..statement.span.end.min(source.len()))
+            .map(|statement| {
+                crate::offsets::char_range_to_bytes(
+                    source,
+                    statement.span.start,
+                    statement.span.end,
+                )
+            })
             .collect(),
     )
 }
@@ -135,5 +141,13 @@ mod tests {
         let step = step_at(source, source.find("let b").unwrap() + 2);
         assert_eq!(&source[step.run.clone()], "let b = (");
         assert!(source[step.next..].starts_with("let c"));
+    }
+
+    #[test]
+    fn stepping_works_after_non_ascii_comments() {
+        let source = "# ─── 濃度 ───\n# ─── 解析 ───\nlet a = 1\nlet b = 2\n";
+        let step = step_at(source, source.find("let a").unwrap() + 2);
+        assert_eq!(&source[step.run.clone()], "let a = 1");
+        assert!(source[step.next..].starts_with("let b"));
     }
 }

@@ -738,6 +738,14 @@ rows
         assert!(!stages[0].failed);
         assert!(stages[1].failed);
         assert_eq!(stages[1].rows_out, "failed");
+
+        // 3. Non-ASCII comments above a pipeline still report exact line & stage text.
+        let unicode = "# ─── 濃度 ───\n# ─── 解析 ───\n\nlet nums = [1, 2, 3]\nnums |> map(|n| n + 1)\n";
+        let (error, stages) = run_traced(unicode, 0, &mut events);
+        assert_eq!(error, None);
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0].line, 5);
+        assert_eq!(stages[0].stage, "map(|n| n + 1)");
     }
 
     #[test]
