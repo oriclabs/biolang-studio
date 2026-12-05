@@ -42,6 +42,10 @@ modes.
 - Left-sidebar **Git** tab (`Files | Examples | Help | Git`): branch name,
   staged/unstaged/untracked status, stage/unstage/stage-all, colored inline
   unified diff preview, jump-to-file, and commit.
+- **Command Palette & Quick Open** (`Ctrl+Shift+P` / `Commands…`): search and
+  run any action, switch open tabs, or open workspace files from the keyboard.
+- **Restart Session** (`Run > Restart Session`) for a clean reproducible slate,
+  and filtered/sorted **`Export…`** (CSV/TSV) on every viewed or result table.
 - Workspace **Find in Files** (`Ctrl+Shift+F` / `Search` sidebar tab): case
   toggle, bounded recursive scan across editable files, and click-to-jump to
   exact line & column.

@@ -38,6 +38,7 @@ gpui_kit::actions!(
         RunScript,
         RunSelection,
         StopRun,
+        RestartSession,
         CopyConsole,
         SaveFile,
         OpenFile,
@@ -47,6 +48,10 @@ gpui_kit::actions!(
         CloseTab,
         FormatDocument,
         FindInFiles,
+        OpenPalette,
+        ClosePalette,
+        PalettePrev,
+        PaletteNext,
         ClearConsole,
         ClearResults,
         TogglePipeTrace,
@@ -101,6 +106,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Find", Search),
                 MenuItem::action("Find in Files", FindInFiles),
+                MenuItem::action("Command Palette…", OpenPalette),
                 MenuItem::action("Format Document", FormatDocument),
             ],
         ),
@@ -110,6 +116,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Run Script", RunScript),
                 MenuItem::action("Run Line or Selection", RunSelection),
                 MenuItem::action("Stop", StopRun),
+                MenuItem::action("Restart Session", RestartSession),
                 MenuItem::separator(),
                 MenuItem::action("Toggle Pipe X-Ray", TogglePipeTrace),
                 MenuItem::separator(),
@@ -156,6 +163,9 @@ pub struct Studio {
     search_input: Entity<InputState>,
     search_case: bool,
     search_results: crate::search::SearchResults,
+    palette_open: bool,
+    palette_input: Entity<InputState>,
+    palette_selected: usize,
     help_search: Entity<InputState>,
     /// The builtin whose details are shown under the help list, by name.
     help_selected: Option<String>,
@@ -496,6 +506,9 @@ impl Studio {
 
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Find in workspace…"));
+        let palette_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Type a command, tab, or file name…")
+        });
         let help_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search builtins"));
         let git_commit_input =
@@ -550,6 +563,18 @@ impl Studio {
                     this.run_workspace_search(cx);
                 }
             }),
+            cx.subscribe_in(&palette_input, window, |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        this.palette_selected = 0;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.execute_palette_selected(window, cx);
+                    }
+                    _ => {}
+                }
+            }),
             cx.subscribe_in(&repl, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.run_repl(window, cx);
@@ -576,6 +601,9 @@ impl Studio {
             search_input,
             search_case: false,
             search_results: crate::search::SearchResults::default(),
+            palette_open: false,
+            palette_input,
+            palette_selected: 0,
             help_search,
             help_selected: None,
             workspace: None,
@@ -971,6 +999,170 @@ impl Studio {
             self.status = "Stopping…".into();
             cx.notify();
         }
+    }
+
+    fn restart_session(&mut self, _: &RestartSession, _: &mut Window, cx: &mut Context<Self>) {
+        if self.running {
+            self.status = "Stop the active run before restarting the session".into();
+            cx.notify();
+            return;
+        }
+        self.cell_queue.clear();
+        self.active_cell = None;
+        self.next_exec_count = 1;
+        self.pipe_stages.clear();
+        self.variables.clear();
+        self.known_variables.borrow_mut().clear();
+        self.push_line("── session restarted", LineKind::Note);
+        self.session.send(Command::Reset);
+        self.status = "Session restarted".into();
+        cx.notify();
+    }
+
+    // ---- command palette -------------------------------------------------
+
+    fn open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = true;
+        self.palette_selected = 0;
+        self.palette_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, _: &ClosePalette, _: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_open {
+            self.palette_open = false;
+            self.focus_editor = true;
+            cx.notify();
+        }
+    }
+
+    fn palette_catalog(&self) -> Vec<crate::palette::PaletteItem> {
+        use crate::palette::{PaletteItem, PaletteTarget};
+        let cmd = |category: &'static str,
+                   label: &str,
+                   shortcut: &'static str,
+                   id: &'static str| PaletteItem {
+            category,
+            label: label.to_string(),
+            shortcut,
+            target: PaletteTarget::Command(id),
+        };
+        let mut items = vec![
+            cmd("Run", "Run Script / Run All Cells", "F5", "run"),
+            cmd("Run", "Run Line, Selection, or Cell", "Ctrl+Enter", "step"),
+            cmd("Run", "Stop Run", "Shift+F5", "stop"),
+            cmd("Run", "Restart Session", "", "restart"),
+            cmd("Run", "Toggle Pipe X-Ray", "", "xray"),
+            cmd("File", "New File", "Ctrl+N", "new_file"),
+            cmd("File", "New Notebook (.bln)", "", "new_nb"),
+            cmd("File", "Open File…", "Ctrl+O", "open_file"),
+            cmd("File", "Open Folder…", "Ctrl+Shift+O", "open_folder"),
+            cmd("File", "Save", "Ctrl+S", "save"),
+            cmd("File", "Close Tab", "Ctrl+W", "close_tab"),
+            cmd("Edit", "Format Document", "Shift+Alt+F", "format"),
+            cmd("Edit", "Find in Files", "Ctrl+Shift+F", "find_in_files"),
+            cmd("View", "Open Genome Browser", "", "genome"),
+            cmd("View", "Layout: Workbench", "", "layout_workbench"),
+            cmd("View", "Layout: Analysis", "", "layout_analysis"),
+            cmd("View", "Layout: Focus", "", "layout_focus"),
+            cmd("View", "Theme: Light", "", "theme_light"),
+            cmd("View", "Theme: Dark", "", "theme_dark"),
+            cmd("View", "Theme: Match System", "", "theme_system"),
+            cmd("View", "Clear Console", "Ctrl+L", "clear_console"),
+            cmd("View", "Clear Tables and Plots", "", "clear_results"),
+        ];
+        for (index, doc) in self.docs.iter().enumerate() {
+            items.push(PaletteItem {
+                category: "Tab",
+                label: doc.title(),
+                shortcut: "",
+                target: PaletteTarget::Tab(index),
+            });
+        }
+        for entry in &self.entries {
+            if !entry.is_dir {
+                items.push(PaletteItem {
+                    category: "File",
+                    label: entry.name.clone(),
+                    shortcut: "",
+                    target: PaletteTarget::File(entry.path.clone()),
+                });
+            }
+        }
+        items
+    }
+
+    fn palette_matches(&self, cx: &App) -> Vec<crate::palette::PaletteItem> {
+        let query = self.palette_input.read(cx).value().to_string();
+        crate::palette::filter(&self.palette_catalog(), &query)
+    }
+
+    fn palette_prev(&mut self, _: &PalettePrev, _: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_selected > 0 {
+            self.palette_selected -= 1;
+            cx.notify();
+        }
+    }
+
+    fn palette_next(&mut self, _: &PaletteNext, _: &mut Window, cx: &mut Context<Self>) {
+        let len = self.palette_matches(cx).len();
+        if len > 0 && self.palette_selected + 1 < len {
+            self.palette_selected += 1;
+            cx.notify();
+        }
+    }
+
+    fn execute_palette_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let matches = self.palette_matches(cx);
+        let Some(item) = matches.get(self.palette_selected).cloned() else {
+            self.palette_open = false;
+            cx.notify();
+            return;
+        };
+        self.execute_palette_item(item, window, cx);
+    }
+
+    fn execute_palette_item(
+        &mut self,
+        item: crate::palette::PaletteItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::palette::PaletteTarget;
+        self.palette_open = false;
+        match item.target {
+            PaletteTarget::Tab(index) => self.activate(index, cx),
+            PaletteTarget::File(path) => self.open_path(&path, false, window, cx),
+            PaletteTarget::Command(id) => match id {
+                "run" => self.run_script(&RunScript, window, cx),
+                "step" => self.run_selection(&RunSelection, window, cx),
+                "stop" => self.stop_run(&StopRun, window, cx),
+                "restart" => self.restart_session(&RestartSession, window, cx),
+                "xray" => self.toggle_pipe_trace(&TogglePipeTrace, window, cx),
+                "new_file" => self.new_file(&NewFile, window, cx),
+                "new_nb" => self.new_notebook(&NewNotebook, window, cx),
+                "open_file" => self.open_file(&OpenFile, window, cx),
+                "open_folder" => self.open_folder(&OpenFolder, window, cx),
+                "save" => self.save_file(&SaveFile, window, cx),
+                "close_tab" => self.close_tab(&CloseTab, window, cx),
+                "format" => self.format_document(&FormatDocument, window, cx),
+                "find_in_files" => self.find_in_files(&FindInFiles, window, cx),
+                "genome" => self.open_genome_browser(&OpenGenomeBrowser, window, cx),
+                "layout_workbench" => self.set_layout(LayoutMode::Workbench, cx),
+                "layout_analysis" => self.set_layout(LayoutMode::Analysis, cx),
+                "layout_focus" => self.set_layout(LayoutMode::Focus, cx),
+                "theme_light" => Self::set_theme(Some(ThemeMode::Light), window, cx),
+                "theme_dark" => Self::set_theme(Some(ThemeMode::Dark), window, cx),
+                "theme_system" => Self::set_theme(None, window, cx),
+                "clear_console" => self.clear_console(&ClearConsole, window, cx),
+                "clear_results" => self.clear_results(&ClearResults, window, cx),
+                _ => {}
+            },
+        }
+        cx.notify();
     }
 
     fn run_repl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2586,6 +2778,45 @@ impl Studio {
         cx.notify();
     }
 
+    /// Export the currently filtered & sorted rows of a table grid to CSV/TSV.
+    fn export_table_grid(
+        &mut self,
+        state: Entity<TableState<Grid>>,
+        suggested_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let (view, order) = {
+            let grid = state.read(cx).delegate();
+            (grid.view.clone(), grid.order.clone())
+        };
+        let directory = self
+            .workspace
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let picked = cx.prompt_for_new_path(&directory, Some(suggested_name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = picked.await else {
+                return;
+            };
+            let result = crate::table::export_delimited(&view, &order, &path);
+            let _ = this.update(cx, |this, cx| {
+                this.status = match result {
+                    Ok(()) => format!(
+                        "Exported {} rows to {}",
+                        group_thousands(order.len()),
+                        file_name(&path)
+                    ),
+                    Err(error) => format!("Cannot export {}: {error}", file_name(&path)),
+                }
+                .into();
+                this.refresh_entries();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Load a different page of a large viewed file without closing the tab.
     fn load_table_page(
         &mut self,
@@ -2794,6 +3025,15 @@ impl Studio {
             .bg(cx.theme().title_bar)
             .child(self.menu_bar.clone())
             .child(div().flex_1().text_center().text_sm().child(title))
+            .child(
+                Button::new("palette-open")
+                    .small()
+                    .ghost()
+                    .label("Commands…")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_palette(&OpenPalette, window, cx)
+                    })),
+            )
             .child(
                 Button::new("layout-toggle")
                     .small()
@@ -3574,6 +3814,24 @@ impl Studio {
                                             cx.notify();
                                         })),
                                 )
+                                .child({
+                                    let export_state = pane.state.clone();
+                                    let suggested = path
+                                        .as_deref()
+                                        .map(|p| format!("{}_filtered.csv", viewer::variable_name(p)))
+                                        .unwrap_or_else(|| "table.csv".to_string());
+                                    Button::new(("doc-export", id))
+                                        .small()
+                                        .ghost()
+                                        .label("Export…")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.export_table_grid(
+                                                export_state.clone(),
+                                                &suggested,
+                                                cx,
+                                            )
+                                        }))
+                                })
                                 .when(path.as_deref().is_some_and(files::is_editable), |bar| {
                                     let path = path.clone();
                                     bar.child(
@@ -5138,6 +5396,21 @@ impl Studio {
                                         cx.notify();
                                     })),
                             )
+                            .child({
+                                let export_state = pane.state.clone();
+                                let suggested = format!("table_{}.csv", index + 1);
+                                Button::new(("result-export", index))
+                                    .small()
+                                    .ghost()
+                                    .label("Export…")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.export_table_grid(
+                                            export_state.clone(),
+                                            &suggested,
+                                            cx,
+                                        )
+                                    }))
+                            })
                             .child(
                                 Button::new(("table-open", index))
                                     .small()
@@ -5455,6 +5728,124 @@ impl Studio {
             )
     }
 
+    fn render_palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let active_bg = theme.list_active;
+        let hover_bg = theme.list_hover;
+        let muted_bg = theme.muted;
+        let mono = theme.mono_font_family.clone();
+
+        let matches = self.palette_matches(cx);
+        let selected = self.palette_selected.min(matches.len().saturating_sub(1));
+
+        let rows: Vec<_> = matches
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let is_selected = index == selected;
+                let item_clone = item.clone();
+                h_flex()
+                    .id(("pal-item", index))
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .cursor_pointer()
+                    .when(is_selected, |row| row.bg(active_bg))
+                    .hover(move |row| row.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.execute_palette_item(item_clone.clone(), window, cx)
+                    }))
+                    .child(
+                        div()
+                            .px_1p5()
+                            .rounded_sm()
+                            .bg(muted_bg)
+                            .text_xs()
+                            .text_color(muted)
+                            .child(item.category),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(item.label),
+                    )
+                    .when(!item.shortcut.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .text_color(muted)
+                                .child(item.shortcut),
+                        )
+                    })
+            })
+            .collect();
+
+        div()
+            .id("palette-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui_kit::black().opacity(0.35))
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(72.))
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_palette(&ClosePalette, window, cx)),
+            )
+            .child(
+                v_flex()
+                    .id("palette-modal")
+                    .w(px(540.))
+                    .max_h(px(420.))
+                    .rounded_lg()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .key_context("Palette")
+                    .on_action(cx.listener(Self::close_palette))
+                    .on_action(cx.listener(Self::palette_prev))
+                    .on_action(cx.listener(Self::palette_next))
+                    .child(
+                        div()
+                            .p_2()
+                            .border_b_1()
+                            .border_color(border)
+                            .child(Input::new(&self.palette_input)),
+                    )
+                    .child(
+                        div()
+                            .id("palette-list")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .when(rows.is_empty(), |list| {
+                                list.child(
+                                    div()
+                                        .p_3()
+                                        .text_sm()
+                                        .text_color(muted)
+                                        .child("No matching commands, tabs, or files."),
+                                )
+                            })
+                            .children(rows),
+                    ),
+            )
+    }
+
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let folder = self
             .workspace
@@ -5497,6 +5888,7 @@ impl Render for Studio {
         }
 
         v_flex()
+            .relative()
             .size_full()
             .track_focus(&self.focus)
             .bg(cx.theme().background)
@@ -5510,6 +5902,8 @@ impl Render for Studio {
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::format_document))
             .on_action(cx.listener(Self::find_in_files))
+            .on_action(cx.listener(Self::open_palette))
+            .on_action(cx.listener(Self::close_palette))
             .on_action(cx.listener(Self::clear_console))
             .on_action(cx.listener(Self::clear_results))
             .on_action(cx.listener(Self::toggle_pipe_trace))
@@ -5525,6 +5919,7 @@ impl Render for Studio {
             }))
             .on_action(cx.listener(Self::copy_console))
             .on_action(cx.listener(Self::stop_run))
+            .on_action(cx.listener(Self::restart_session))
             .on_action(cx.listener(Self::run_selection))
             .on_action(cx.listener(|_, _: &ThemeLight, window, cx| {
                 Self::set_theme(Some(ThemeMode::Light), window, cx)
@@ -5629,6 +6024,9 @@ impl Render for Studio {
                 }),
             )
             .child(self.render_status(cx))
+            .when(self.palette_open, |root| {
+                root.child(self.render_palette(cx))
+            })
     }
 }
 

@@ -341,6 +341,31 @@ fn matches_clause(view: &TableView, row: &[String], clause: &Clause) -> bool {
     }
 }
 
+/// Write the rows of `view` selected by `order` (respecting the current filter
+/// and sort) to `path` as CSV or TSV (inferred from `.tsv`/`.tab` extension).
+pub fn export_delimited(view: &TableView, order: &[usize], path: &std::path::Path) -> Result<(), String> {
+    let delimiter = if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("tsv") || e.eq_ignore_ascii_case("tab"))
+    {
+        b'\t'
+    } else {
+        b','
+    };
+    let mut writer = csv::WriterBuilder::new()
+        .delimiter(delimiter)
+        .from_path(path)
+        .map_err(|e| e.to_string())?;
+    writer.write_record(&view.columns).map_err(|e| e.to_string())?;
+    for &row_ix in order {
+        if let Some(row) = view.rows.get(row_ix) {
+            writer.write_record(row).map_err(|e| e.to_string())?;
+        }
+    }
+    writer.flush().map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,5 +476,33 @@ mod tests {
             arrange(&sample(), "chr17", Some((0, Direction::Descending))),
             [0, 1]
         );
+    }
+
+    #[test]
+    fn exports_filtered_and_sorted_rows_to_csv_and_tsv() {
+        let dir = std::env::temp_dir().join(format!("biolang-studio-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let view = sample();
+        let order = arrange(&view, "chrom=chr17", Some((2, Direction::Descending)));
+
+        let csv_path = dir.join("filtered.csv");
+        export_delimited(&view, &order, &csv_path).unwrap();
+        let csv_text = std::fs::read_to_string(&csv_path).unwrap();
+        assert_eq!(
+            csv_text.lines().collect::<Vec<_>>(),
+            ["gene,chrom,length", "BRCA1,chr17,81189", "TP53,chr17,19149"]
+        );
+
+        let tsv_path = dir.join("filtered.tsv");
+        export_delimited(&view, &order, &tsv_path).unwrap();
+        let tsv_text = std::fs::read_to_string(&tsv_path).unwrap();
+        assert_eq!(
+            tsv_text.lines().collect::<Vec<_>>(),
+            ["gene\tchrom\tlength", "BRCA1\tchr17\t81189", "TP53\tchr17\t19149"]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

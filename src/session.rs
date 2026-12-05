@@ -54,6 +54,8 @@ pub enum Command {
         /// running a selection or statement with Ctrl+Enter).
         line_offset: usize,
     },
+    /// Reset the interpreter to a clean state, clearing all user variables.
+    Reset,
 }
 
 pub enum Event {
@@ -159,7 +161,26 @@ fn worker(
             echo_value,
             trace,
             line_offset,
-        } = command;
+        } = command
+        else {
+            interrupt.store(false, Ordering::Relaxed);
+            bl_core::warnings::reset();
+            interpreter = Interpreter::new();
+            builtins = interpreter
+                .env()
+                .list_global_vars()
+                .into_iter()
+                .map(|(name, _)| name.to_string())
+                .collect();
+            let _ = events.unbounded_send(Event::Finished {
+                error: None,
+                stopped: false,
+                elapsed: Duration::ZERO,
+                variables: Vec::new(),
+                pipe_stages: Vec::new(),
+            });
+            continue;
+        };
         // A stop pressed after the last run ended must not cancel this one,
         // and warnings raised in an earlier run should be shown again if a
         // later run hits the same condition.
@@ -702,5 +723,21 @@ rows
         assert!(!stages[0].failed);
         assert!(stages[1].failed);
         assert_eq!(stages[1].rows_out, "failed");
+    }
+
+    #[test]
+    fn restarting_the_session_clears_user_variables_and_keeps_working() {
+        let (session, mut events) = Session::start();
+        let (_, _, error, vars) = run_to_end(&session, &mut events, "let temp = 99", false);
+        assert_eq!(error, None);
+        assert!(vars.iter().any(|v| v.name == "temp"));
+
+        let (_, _, error, _, vars) = finish(&mut events, || session.send(Command::Reset));
+        assert_eq!(error, None);
+        assert!(vars.is_empty());
+
+        let (output, _, error, _) = run_to_end(&session, &mut events, "1 + 2", true);
+        assert_eq!(error, None);
+        assert_eq!(output.trim(), "3");
     }
 }
