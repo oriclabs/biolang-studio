@@ -31,6 +31,10 @@ modes.
 - Pipe X-Ray tab in the inspector: per-stage `|>` row flow (`in → out` and
   retention %), proportional timing bars, automatic highlighting of the first
   stage that emptied rows or failed, and click-to-jump to the stage line.
+- Workspace memory: reopens the last folder, open file tabs, active tab, and
+  Pipe X-Ray preference when launched without CLI file arguments.
+- Cross-platform GitHub Actions CI (`windows`, `macos`, `ubuntu`) testing
+  `biolang_studio`, `biolang-studio`, and `biolang-view`.
 - `--run` on the command line opens a script and runs it.
 - Tables sort by clicking a column header (numbers as numbers, missing
   values last), support structured biologist filters (`chrom=chr17 padj<0.05`,

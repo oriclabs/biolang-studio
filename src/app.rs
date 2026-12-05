@@ -178,6 +178,9 @@ pub struct Studio {
     /// Export resolution preset for `Copy PNG` and `Save PNG…`.
     png_preset: crate::plot_export::ScalePreset,
 
+    /// True while restoring a saved workspace on startup (suppresses
+    /// redundant intermediate writes to `workspace.json`).
+    restoring_workspace: bool,
     running: bool,
     status: SharedString,
     /// Give the editor focus on the next frame. Key bindings dispatch from the
@@ -364,6 +367,8 @@ impl Studio {
             }),
         ];
 
+        let saved_workspace = crate::settings::load_workspace();
+
         let mut studio = Self {
             focus: cx.focus_handle(),
             menu_bar: AppMenuBar::new(cx),
@@ -389,13 +394,14 @@ impl Studio {
             variables: Vec::new(),
             known_variables: Default::default(),
             inspector: InspectorTab::Variables,
-            trace_pipes: true,
+            trace_pipes: saved_workspace.trace_pipes,
             pipe_stages: Vec::new(),
             last_run_was_script: false,
             results: Vec::new(),
             pending: Vec::new(),
             selected_result: 0,
             png_preset: crate::plot_export::ScalePreset::Retina2x,
+            restoring_workspace: true,
             running: false,
             focus_editor: true,
             status: "Ready".into(),
@@ -411,26 +417,48 @@ impl Studio {
                 return true;
             };
             if !this.read(cx).docs.iter().any(Doc::is_dirty) {
+                this.read(cx).persist_workspace();
                 return true;
             }
             this.update(cx, |this, cx| this.close_window(window, cx));
             false
         });
 
-        for path in targets {
-            if path.is_dir() {
-                if studio.workspace.is_none() {
-                    studio.set_workspace(path, cx);
+        if targets.is_empty() {
+            if let Some(dir) = saved_workspace.workspace.filter(|dir| dir.is_dir()) {
+                studio.set_workspace(dir, cx);
+            }
+            for tab in &saved_workspace.open_tabs {
+                if tab.path.is_file() {
+                    studio.open_path(&tab.path, tab.as_text, window, cx);
                 }
-            } else if path.is_file() {
-                if studio.workspace.is_none() {
-                    if let Some(parent) = path.parent() {
-                        studio.set_workspace(parent.to_path_buf(), cx);
+            }
+            if let Some(active_path) = saved_workspace.active_tab {
+                if let Some(index) = studio
+                    .docs
+                    .iter()
+                    .position(|doc| doc.path.as_deref() == Some(active_path.as_path()))
+                {
+                    studio.activate(index, cx);
+                }
+            }
+        } else {
+            for path in targets {
+                if path.is_dir() {
+                    if studio.workspace.is_none() {
+                        studio.set_workspace(path, cx);
                     }
+                } else if path.is_file() {
+                    if studio.workspace.is_none() {
+                        if let Some(parent) = path.parent() {
+                            studio.set_workspace(parent.to_path_buf(), cx);
+                        }
+                    }
+                    studio.open_path(&path, false, window, cx);
                 }
-                studio.open_path(&path, false, window, cx);
             }
         }
+        studio.restoring_workspace = false;
         if studio.docs.is_empty() {
             studio.add_script(None, "untitled", STARTER, window, cx);
         }
@@ -583,12 +611,37 @@ impl Studio {
 
     fn toggle_pipe_trace(&mut self, _: &TogglePipeTrace, _: &mut Window, cx: &mut Context<Self>) {
         self.trace_pipes = !self.trace_pipes;
+        self.persist_workspace();
         self.status = if self.trace_pipes {
             "Pipe X-Ray enabled".into()
         } else {
             "Pipe X-Ray disabled".into()
         };
         cx.notify();
+    }
+
+    fn persist_workspace(&self) {
+        if self.restoring_workspace {
+            return;
+        }
+        let open_tabs = self
+            .docs
+            .iter()
+            .filter_map(|doc| {
+                let path = doc.path.clone()?;
+                Some(crate::settings::OpenTab {
+                    path,
+                    as_text: doc.editor().is_some(),
+                })
+            })
+            .collect();
+        let state = crate::settings::WorkspaceState {
+            workspace: self.workspace.clone(),
+            open_tabs,
+            active_tab: self.active_path(),
+            trace_pipes: self.trace_pipes,
+        };
+        crate::settings::save_workspace(&state);
     }
 
     fn jump_to_stage(
@@ -717,6 +770,7 @@ impl Studio {
         self.expanded.clear();
         self.entries = files::list(&root, &self.expanded);
         self.workspace = Some(root);
+        self.persist_workspace();
         cx.notify();
     }
 
@@ -759,6 +813,7 @@ impl Studio {
     fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
         self.active = index;
         self.focus_editor = true;
+        self.persist_workspace();
         cx.notify();
     }
 
@@ -904,6 +959,7 @@ impl Studio {
                     Ok(bytes) => {
                         let image = Arc::new(Image::from_bytes(image, bytes));
                         self.push_doc(Some(path.to_path_buf()), &name, DocKind::Image(image));
+                        self.persist_workspace();
                         self.status = format!("Viewing {name}").into();
                     }
                     Err(error) => self.status = format!("Cannot open {name}: {error}").into(),
@@ -927,6 +983,7 @@ impl Studio {
                             truncated: loaded.truncated,
                         },
                     );
+                    self.persist_workspace();
                     self.status = format!("Viewing {name}").into();
                 }
                 Err(error) => self.status = format!("{name}: {error}").into(),
@@ -951,6 +1008,7 @@ impl Studio {
         match std::fs::read_to_string(path) {
             Ok(text) => {
                 self.add_script(Some(path.to_path_buf()), &name, &text, window, cx);
+                self.persist_workspace();
                 self.status = format!("Opened {name}").into();
             }
             Err(error) => {
@@ -1071,6 +1129,7 @@ impl Studio {
         }
         // The closed tab may have held focus; hand it to whatever shows now.
         self.focus_editor = true;
+        self.persist_workspace();
         cx.notify();
     }
 
@@ -1201,6 +1260,7 @@ impl Studio {
                 if let DocKind::Script { dirty, .. } = &mut doc.kind {
                     *dirty = false;
                 }
+                self.persist_workspace();
                 self.status = format!("Saved {}", file_name(path)).into();
                 true
             }

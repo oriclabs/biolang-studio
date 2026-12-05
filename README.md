@@ -41,7 +41,9 @@ On macOS, use `Cmd` in place of `Ctrl` (except `Ctrl+Space` for completions).
 | Up / Down in the REPL line | Earlier / later commands (saved between launches) |
 | Ctrl+L | Clear console |
 
-Light, dark, or system theme is under View and is remembered.
+Light, dark, or system theme is under View and is remembered. The last opened
+workspace folder, open tabs, and Pipe X-Ray toggle are also restored on launch
+when no CLI paths are given.
 
 ## Layout
 

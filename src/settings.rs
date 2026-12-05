@@ -1,11 +1,13 @@
-//! What the studio remembers between launches: the theme and the sidebar tab.
-//!
-//! Each is one word in its own small file. That is two files rather than a
-//! settings format because neither value has structure to describe.
+//! What the studio remembers between launches: theme, sidebar tab, and the
+//! last opened workspace folder, tabs, and Pipe X-Ray toggle.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::component::ThemeMode;
+use serde::{Deserialize, Serialize};
+
+/// Cap on saved open tabs so restoring a session stays fast.
+const MAX_SAVED_TABS: usize = 24;
 
 fn setting_file(name: &str) -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("biolang-studio").join(name))
@@ -48,6 +50,77 @@ pub fn save_theme(mode: Option<ThemeMode>) {
     let _ = std::fs::write(path, word(mode));
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenTab {
+    pub path: PathBuf,
+    /// True when a tabular file was explicitly opened as plain text.
+    #[serde(default)]
+    pub as_text: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceState {
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
+    #[serde(default)]
+    pub open_tabs: Vec<OpenTab>,
+    #[serde(default)]
+    pub active_tab: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub trace_pipes: bool,
+}
+
+impl Default for WorkspaceState {
+    fn default() -> Self {
+        Self {
+            workspace: None,
+            open_tabs: Vec::new(),
+            active_tab: None,
+            trace_pipes: true,
+        }
+    }
+}
+
+pub fn load_workspace() -> WorkspaceState {
+    setting_file("workspace.json")
+        .map(|path| load_workspace_from(&path))
+        .unwrap_or_default()
+}
+
+fn load_workspace_from(path: &Path) -> WorkspaceState {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return WorkspaceState::default();
+    };
+    let mut state: WorkspaceState = serde_json::from_str(&text).unwrap_or_default();
+    if state.open_tabs.len() > MAX_SAVED_TABS {
+        state.open_tabs.truncate(MAX_SAVED_TABS);
+    }
+    state
+}
+
+pub fn save_workspace(state: &WorkspaceState) {
+    if let Some(path) = setting_file("workspace.json") {
+        save_workspace_to(state, &path);
+    }
+}
+
+fn save_workspace_to(state: &WorkspaceState, path: &Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut trimmed = state.clone();
+    if trimmed.open_tabs.len() > MAX_SAVED_TABS {
+        trimmed.open_tabs.truncate(MAX_SAVED_TABS);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&trimmed) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
 fn word(mode: Option<ThemeMode>) -> &'static str {
     match mode {
         Some(ThemeMode::Light) => "light",
@@ -74,5 +147,37 @@ mod tests {
             assert_eq!(parse(word(mode)), mode);
         }
         assert_eq!(parse("anything else"), None);
+    }
+
+    #[test]
+    fn workspace_state_round_trips_and_caps_tabs() {
+        let dir =
+            std::env::temp_dir().join(format!("biolang-studio-workspace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("workspace.json");
+
+        let tabs: Vec<OpenTab> = (0..MAX_SAVED_TABS + 5)
+            .map(|i| OpenTab {
+                path: PathBuf::from(format!("/project/script_{i}.bl")),
+                as_text: i % 2 == 0,
+            })
+            .collect();
+        let state = WorkspaceState {
+            workspace: Some(PathBuf::from("/project")),
+            open_tabs: tabs,
+            active_tab: Some(PathBuf::from("/project/script_1.bl")),
+            trace_pipes: false,
+        };
+        save_workspace_to(&state, &path);
+
+        let loaded = load_workspace_from(&path);
+        assert_eq!(loaded.workspace, state.workspace);
+        assert_eq!(loaded.active_tab, state.active_tab);
+        assert!(!loaded.trace_pipes);
+        assert_eq!(loaded.open_tabs.len(), MAX_SAVED_TABS);
+        assert_eq!(loaded.open_tabs[0].path, PathBuf::from("/project/script_0.bl"));
+        assert!(loaded.open_tabs[0].as_text);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
