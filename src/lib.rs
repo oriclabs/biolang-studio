@@ -13,6 +13,7 @@ pub mod notebook;
 pub mod palette;
 pub mod pipe_xray;
 pub mod plot_export;
+pub mod run_history;
 pub mod search;
 pub mod select;
 pub mod session;

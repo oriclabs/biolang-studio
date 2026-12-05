@@ -210,6 +210,8 @@ pub struct Studio {
     trace_pipes: bool,
     /// Pipe stages from the most recent traced run.
     pipe_stages: Vec<crate::pipe_xray::StageView>,
+    /// Chronological provenance log of runs in this session.
+    run_history: crate::run_history::RunHistory,
     /// Whether the active run came from a full script (replacing prior Pipe X-Ray
     /// stages even if the script had no pipes).
     last_run_was_script: bool,
@@ -300,6 +302,7 @@ impl LayoutMode {
 enum InspectorTab {
     Variables,
     PipeXRay,
+    History,
 }
 
 /// The tabs of the bottom console/terminal pane.
@@ -635,6 +638,7 @@ impl Studio {
             inspector: InspectorTab::Variables,
             trace_pipes: saved_workspace.trace_pipes,
             pipe_stages: Vec::new(),
+            run_history: crate::run_history::RunHistory::new(),
             last_run_was_script: false,
             results: Vec::new(),
             pending: Vec::new(),
@@ -728,6 +732,7 @@ impl Studio {
                 }
             }
             Event::Warning(message) => {
+                self.run_history.note_warning();
                 self.flush_partial();
                 for (index, line) in message.lines().enumerate() {
                     let text = if index == 0 {
@@ -748,6 +753,7 @@ impl Studio {
                 }
             }
             Event::Result(view) => {
+                self.run_history.note_result();
                 if let Some((doc_id, cell_id)) = self.active_cell {
                     if !self.nb_cell_hides_output(doc_id, cell_id, cx) {
                         if let Some(cell) = self.nb_cell_mut(doc_id, cell_id) {
@@ -768,6 +774,7 @@ impl Studio {
             } => {
                 self.flush_partial();
                 self.running = false;
+                self.run_history.finish(elapsed, error.as_deref(), stopped);
                 if self.last_run_was_script || !pipe_stages.is_empty() {
                     let spotlight = pipe_stages.iter().any(|stage| stage.failed || stage.emptied);
                     self.pipe_stages = pipe_stages;
@@ -858,7 +865,15 @@ impl Studio {
         let name = self.active_doc().map(Doc::title).unwrap_or_default();
         self.push_line(&format!("── run {name}"), LineKind::Note);
         self.last_run_was_script = true;
-        self.start(source, self.active_path(), false, 0, cx);
+        self.start(
+            crate::run_history::RunKind::Script,
+            name,
+            source,
+            self.active_path(),
+            false,
+            0,
+            cx,
+        );
     }
 
     /// Run the selection, or with nothing selected the statement under the
@@ -934,7 +949,20 @@ impl Studio {
             self.push_line(&format!("{prompt}{line}"), LineKind::Input);
         }
         self.last_run_was_script = false;
-        self.start(code, self.active_path(), true, line_offset, cx);
+        let step_label = format!(
+            "{}:{}",
+            self.active_doc().map(Doc::title).unwrap_or_else(|| "step".into()),
+            line_offset + 1
+        );
+        self.start(
+            crate::run_history::RunKind::Step,
+            step_label,
+            code,
+            self.active_path(),
+            true,
+            line_offset,
+            cx,
+        );
     }
 
     fn toggle_pipe_trace(&mut self, _: &TogglePipeTrace, _: &mut Window, cx: &mut Context<Self>) {
@@ -1065,6 +1093,8 @@ impl Studio {
             cmd("Edit", "Format Document", "Shift+Alt+F", "format"),
             cmd("Edit", "Find in Files", "Ctrl+Shift+F", "find_in_files"),
             cmd("View", "Open Genome Browser", "", "genome"),
+            cmd("View", "Show Run History", "", "show_history"),
+            cmd("Run", "Export Session Log (.bl)", "", "export_history"),
             cmd("View", "Layout: Workbench", "", "layout_workbench"),
             cmd("View", "Layout: Analysis", "", "layout_analysis"),
             cmd("View", "Layout: Focus", "", "layout_focus"),
@@ -1151,6 +1181,13 @@ impl Studio {
                 "format" => self.format_document(&FormatDocument, window, cx),
                 "find_in_files" => self.find_in_files(&FindInFiles, window, cx),
                 "genome" => self.open_genome_browser(&OpenGenomeBrowser, window, cx),
+                "show_history" => {
+                    if self.layout == LayoutMode::Focus {
+                        self.layout = LayoutMode::Workbench;
+                    }
+                    self.inspector = InspectorTab::History;
+                }
+                "export_history" => self.export_run_history(window, cx),
                 "layout_workbench" => self.set_layout(LayoutMode::Workbench, cx),
                 "layout_analysis" => self.set_layout(LayoutMode::Analysis, cx),
                 "layout_focus" => self.set_layout(LayoutMode::Focus, cx),
@@ -1179,7 +1216,15 @@ impl Studio {
         self.history.save();
         self.push_line(&format!("bl> {source}"), LineKind::Input);
         self.last_run_was_script = false;
-        self.start(source, None, true, 0, cx);
+        self.start(
+            crate::run_history::RunKind::Repl,
+            "REPL".to_string(),
+            source,
+            None,
+            true,
+            0,
+            cx,
+        );
     }
 
     fn history_previous(&mut self, _: &HistoryPrevious, window: &mut Window, cx: &mut Context<Self>) {
@@ -1303,12 +1348,16 @@ impl Studio {
 
     fn start(
         &mut self,
+        kind: crate::run_history::RunKind,
+        label: String,
         source: String,
         file: Option<PathBuf>,
         echo_value: bool,
         line_offset: usize,
         cx: &mut Context<Self>,
     ) {
+        self.run_history
+            .begin(kind, label, source.clone(), file.clone(), echo_value, line_offset);
         self.running = true;
         self.status = "Running…".into();
         self.session.send(Command::Run {
@@ -1318,6 +1367,65 @@ impl Studio {
             trace: self.trace_pipes,
             line_offset,
         });
+        cx.notify();
+    }
+
+    fn rerun_history_record(&mut self, record: crate::run_history::RunRecord, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        self.push_line(&format!("── replay #{} ({})", record.id, record.label), LineKind::Note);
+        self.last_run_was_script = record.kind == crate::run_history::RunKind::Script;
+        self.start(
+            record.kind,
+            format!("replay {}", record.label),
+            record.source,
+            record.file,
+            record.echo_value,
+            record.line_offset,
+            cx,
+        );
+    }
+
+    fn export_run_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let script = self.run_history.export_script();
+        self.add_script(None, "session_log.bl", &script, window, cx);
+        self.status = "Exported session log to session_log.bl".into();
+        cx.notify();
+    }
+
+    fn quick_plot_column(
+        &mut self,
+        table_state: Entity<TableState<Grid>>,
+        col_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let (view, order) = {
+            let grid = table_state.read(cx).delegate();
+            (grid.view.clone(), grid.order.clone())
+        };
+        let Some((title, svg)) = crate::table_stats::quick_plot_svg(&view, &order, col_ix) else {
+            self.status = "Column has no non-missing values to plot".into();
+            cx.notify();
+            return;
+        };
+        let image = Arc::new(Image::from_bytes(
+            ImageFormat::Svg,
+            svg.as_bytes().to_vec(),
+        ));
+        self.results.push(Shown::Plot {
+            svg: svg.into(),
+            image,
+        });
+        if self.results.len() > MAX_RESULTS {
+            let excess = self.results.len() - MAX_RESULTS;
+            self.results.drain(..excess);
+        }
+        self.selected_result = self.results.len() - 1;
+        if self.layout == LayoutMode::Focus {
+            self.layout = LayoutMode::Analysis;
+        }
+        self.status = format!("Plotted {title} ({} rows)", group_thousands(order.len())).into();
         cx.notify();
     }
 
@@ -1446,7 +1554,15 @@ impl Studio {
         }
         self.push_line(&format!("bl> {expr}"), LineKind::Input);
         self.last_run_was_script = false;
-        self.start(expr, None, true, 0, cx);
+        self.start(
+            crate::run_history::RunKind::Action,
+            expr.clone(),
+            expr,
+            None,
+            true,
+            0,
+            cx,
+        );
     }
 
     fn git_refresh(&mut self, cx: &mut Context<Self>) {
@@ -2171,7 +2287,15 @@ impl Studio {
         self.push_line(&format!("── cell [{exec_n}]"), LineKind::Note);
         self.active_cell = Some((doc_id, cell_id));
         self.last_run_was_script = false;
-        self.start(source, file, true, 0, cx);
+        self.start(
+            crate::run_history::RunKind::Cell,
+            format!("cell [{exec_n}]"),
+            source,
+            file,
+            true,
+            0,
+            cx,
+        );
     }
 
     fn nb_insert_cell(
@@ -2542,6 +2666,7 @@ impl Studio {
         let (Some(path), DocKind::Table { format: Some(format), .. }) = (&doc.path, &doc.kind) else {
             return;
         };
+        let load_label = format!("load {}", file_name(path));
         let code = viewer::load_statement(path, *format, |name| {
             crate::highlight::KEYWORDS.contains(&name)
                 || crate::library::builtins()
@@ -2550,7 +2675,15 @@ impl Studio {
         });
         self.push_line(&format!("bl> {code}"), LineKind::Input);
         self.last_run_was_script = false;
-        self.start(code, None, true, 0, cx);
+        self.start(
+            crate::run_history::RunKind::Action,
+            load_label,
+            code,
+            None,
+            true,
+            0,
+            cx,
+        );
     }
 
     fn open_folder(&mut self, _: &OpenFolder, _: &mut Window, cx: &mut Context<Self>) {
@@ -2867,7 +3000,15 @@ impl Studio {
         }
         self.push_line(&format!("bl> {name}"), LineKind::Input);
         self.last_run_was_script = false;
-        self.start(name.to_string(), None, true, 0, cx);
+        self.start(
+            crate::run_history::RunKind::Action,
+            format!("inspect {name}"),
+            name.to_string(),
+            None,
+            true,
+            0,
+            cx,
+        );
     }
 
     fn clear_results(&mut self, _: &ClearResults, _: &mut Window, cx: &mut Context<Self>) {
@@ -3904,6 +4045,7 @@ impl Studio {
                                                 id,
                                                 &stats,
                                                 filter_for_stats.clone(),
+                                                pane.state.clone(),
                                                 cx,
                                             )),
                                     )
@@ -5114,10 +5256,12 @@ impl Studio {
         let selected = match self.inspector {
             InspectorTab::Variables => 0,
             InspectorTab::PipeXRay => 1,
+            InspectorTab::History => 2,
         };
         let body = match self.inspector {
             InspectorTab::Variables => self.render_variables(cx).into_any_element(),
             InspectorTab::PipeXRay => self.render_pipe_xray(cx).into_any_element(),
+            InspectorTab::History => self.render_run_history(cx).into_any_element(),
         };
         v_flex()
             .size_full()
@@ -5127,14 +5271,200 @@ impl Studio {
                     .on_click(cx.listener(|this, index: &usize, _, cx| {
                         this.inspector = match *index {
                             1 => InspectorTab::PipeXRay,
+                            2 => InspectorTab::History,
                             _ => InspectorTab::Variables,
                         };
                         cx.notify();
                     }))
                     .child(Tab::new().label(format!("Variables ({})", self.variables.len())))
-                    .child(Tab::new().label(xray_label)),
+                    .child(Tab::new().label(xray_label))
+                    .child(Tab::new().label(format!("History ({})", self.run_history.len()))),
             )
             .child(div().flex_1().min_h_0().child(body))
+    }
+
+    fn render_run_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::run_history::RunStatus;
+
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let warning = theme.warning;
+        let danger = theme.danger;
+        let border = theme.border;
+        let muted_bg = theme.muted;
+        let mono = theme.mono_font_family.clone();
+
+        let has_records = !self.run_history.is_empty();
+        let running = self.running;
+        let rows: Vec<_> = self
+            .run_history
+            .newest_first()
+            .map(|rec| {
+                let (icon, color) = match &rec.status {
+                    RunStatus::Running => ("●", primary),
+                    RunStatus::Ok => ("✓", primary),
+                    RunStatus::Stopped => ("■", warning),
+                    RunStatus::Error(_) => ("✕", danger),
+                };
+                let mut meta = Vec::new();
+                if let Some(elapsed) = &rec.elapsed {
+                    meta.push(elapsed.clone());
+                }
+                if rec.results > 0 {
+                    meta.push(format!(
+                        "{} {}",
+                        rec.results,
+                        if rec.results == 1 { "result" } else { "results" }
+                    ));
+                }
+                if rec.warnings > 0 {
+                    meta.push(format!("{} warn", rec.warnings));
+                }
+                let meta_text = meta.join(" · ");
+                let err_msg = match &rec.status {
+                    RunStatus::Error(msg) => Some(msg.clone()),
+                    _ => None,
+                };
+                let rec_replay = rec.clone();
+                let source_copy = rec.source.clone();
+                let id = rec.id;
+
+                v_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(border.opacity(0.5))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().text_xs().text_color(color).child(icon))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(mono.clone())
+                                    .text_color(muted)
+                                    .child(format!("#{id}")),
+                            )
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(muted_bg)
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(rec.kind.badge()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .child(rec.label.clone()),
+                            )
+                            .when(!meta_text.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_color(muted)
+                                        .child(meta_text),
+                                )
+                            })
+                            .child(
+                                Button::new(("hist-rerun", id))
+                                    .small()
+                                    .ghost()
+                                    .disabled(running)
+                                    .label("Re-run")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.rerun_history_record(rec_replay.clone(), cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(("hist-copy", id))
+                                    .small()
+                                    .ghost()
+                                    .label("Copy")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(
+                                            gpui_kit::ClipboardItem::new_string(source_copy.clone()),
+                                        );
+                                        this.status = format!("Copied run #{id} to clipboard").into();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(!rec.preview.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .text_color(muted)
+                                .child(rec.preview.clone()),
+                        )
+                    })
+                    .when_some(err_msg, |card, msg| {
+                        card.child(div().truncate().text_xs().text_color(danger).child(msg))
+                    })
+            })
+            .collect();
+
+        v_flex()
+            .size_full()
+            .when(has_records, |panel| {
+                panel.child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_1()
+                        .items_center()
+                        .justify_end()
+                        .border_b_1()
+                        .border_color(border)
+                        .child(
+                            Button::new("hist-export")
+                                .small()
+                                .ghost()
+                                .label("Export .bl")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.export_run_history(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("hist-clear")
+                                .small()
+                                .ghost()
+                                .label("Clear")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_history.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("run-history")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .when(!has_records, |list| {
+                        list.child(
+                            div()
+                                .p_3()
+                                .text_sm()
+                                .text_color(muted)
+                                .child("Runs, stepped statements, cells, and REPL commands are recorded here for replay or .bl export."),
+                        )
+                    })
+                    .children(rows),
+            )
     }
 
     fn render_variables(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5439,6 +5769,7 @@ impl Studio {
                                     10_000 + index,
                                     &stats,
                                     filter_for_stats.clone(),
+                                    pane.state.clone(),
                                     cx,
                                 )),
                         )
@@ -5541,6 +5872,7 @@ impl Studio {
         scope_id: usize,
         stats: &[crate::table_stats::ColumnSummary],
         filter_input: Entity<InputState>,
+        table_state: Entity<TableState<Grid>>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         use crate::table_stats::{format_stat, ColumnDetail};
@@ -5701,6 +6033,8 @@ impl Studio {
                             }
                         };
 
+                        let can_plot = !matches!(col.detail, ColumnDetail::Empty);
+                        let plot_state = table_state.clone();
                         v_flex()
                             .px_3()
                             .py_2()
@@ -5721,7 +6055,22 @@ impl Studio {
                                     )
                                     .child(div().text_color(muted).child(col.kind))
                                     .child(div().text_color(muted).child(unique_text))
-                                    .child(div().text_color(missing_color).child(missing_text)),
+                                    .child(div().text_color(missing_color).child(missing_text))
+                                    .when(can_plot, |row| {
+                                        row.child(
+                                            Button::new(("col-plot", scope_id * 1_000 + col_ix))
+                                                .small()
+                                                .ghost()
+                                                .label("Plot")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.quick_plot_column(
+                                                        plot_state.clone(),
+                                                        col_ix,
+                                                        cx,
+                                                    )
+                                                })),
+                                        )
+                                    }),
                             )
                             .child(detail_el)
                     })),

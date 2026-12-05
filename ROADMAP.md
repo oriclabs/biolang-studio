@@ -45,7 +45,11 @@ modes.
 - **Command Palette & Quick Open** (`Ctrl+Shift+P` / `Commands…`): search and
   run any action, switch open tabs, or open workspace files from the keyboard.
 - **Restart Session** (`Run > Restart Session`) for a clean reproducible slate,
-  and filtered/sorted **`Export…`** (CSV/TSV) on every viewed or result table.
+  filtered/sorted **`Export…`** (CSV/TSV) on every viewed or result table,
+  one-click **`Plot`** histograms and top-value bar charts directly from the
+  Column Stats drawer, and a **Run History** inspector tab (`Variables | Pipe
+  X-Ray | History`) with status, timings, one-click `Re-run`, `Copy`, and
+  reproducible `Export .bl` session log export.
 - Workspace **Find in Files** (`Ctrl+Shift+F` / `Search` sidebar tab): case
   toggle, bounded recursive scan across editable files, and click-to-jump to
   exact line & column.
