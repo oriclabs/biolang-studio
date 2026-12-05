@@ -55,7 +55,7 @@ fn default_true() -> bool {
 }
 
 fn default_layout() -> String {
-    "workbench".to_string()
+    "standard".to_string()
 }
 
 /// Stable 64-bit FNV-1a key for a project root path so each folder remembers

@@ -59,6 +59,9 @@ gpui_kit::actions!(
         TogglePipeTrace,
         OpenGenomeBrowser,
         OpenApiClient,
+        ShowShortcuts,
+        ShowAbout,
+        ModeSimple,
         ModeWorkbench,
         ModeAnalysis,
         ModeFocus,
@@ -135,7 +138,8 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Genome Browser", OpenGenomeBrowser),
                 MenuItem::action("Bio API Client", OpenApiClient),
                 MenuItem::separator(),
-                MenuItem::action("Workbench Layout", ModeWorkbench),
+                MenuItem::action("Standard Layout (4-Pane)", ModeSimple),
+                MenuItem::action("Workbench Layout (All Tools)", ModeWorkbench),
                 MenuItem::action("Analysis Layout", ModeAnalysis),
                 MenuItem::action("Focus Layout", ModeFocus),
                 MenuItem::separator(),
@@ -144,6 +148,13 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Match System Theme", ThemeSystem),
                 MenuItem::separator(),
                 MenuItem::action("Clear Tables and Plots", ClearResults),
+            ],
+        ),
+        menu(
+            "Help",
+            vec![
+                MenuItem::action("Keyboard Shortcuts & Guide", ShowShortcuts),
+                MenuItem::action("About BioLang Studio", ShowAbout),
             ],
         ),
     ]
@@ -176,6 +187,10 @@ pub struct Studio {
     palette_open: bool,
     palette_input: Entity<InputState>,
     palette_selected: usize,
+    help_modal: Option<HelpModal>,
+    /// Last surfaced error, shown in a persistent dismissible banner above the
+    /// status bar so failures are never overwritten silently.
+    last_error: Option<SharedString>,
     help_search: Entity<InputState>,
     /// The builtin whose details are shown under the help list, by name.
     help_selected: Option<String>,
@@ -236,6 +251,8 @@ pub struct Studio {
     png_preset: crate::plot_export::ScalePreset,
     /// `(doc_id, cell_id)` when the current session run belongs to a notebook cell.
     active_cell: Option<(usize, usize)>,
+    /// `doc_id` when the current session run was launched from a Bio API Client tab.
+    active_api_doc: Option<usize>,
     /// Remaining notebook cells queued by `Run All`.
     cell_queue: VecDeque<(usize, usize)>,
     /// Monotonic execution counter shown as `[1]`, `[2]` on notebook cells.
@@ -281,10 +298,18 @@ enum SidebarTab {
     Git,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HelpModal {
+    Shortcuts,
+    About,
+}
+
 /// Workspace panel arrangements.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LayoutMode {
-    /// Sidebar + Editor/Console + Inspector/Results.
+    /// Calm 4-pane default: Files/Examples/Help + Editor/Console + Variables/X-Ray + Results.
+    Simple,
+    /// Full workbench: adds Search & Git in sidebar, Run Command tab, History tab, and API Client button.
     Workbench,
     /// Editor/Console + wide Inspector/Results (sidebar hidden).
     Analysis,
@@ -295,6 +320,7 @@ enum LayoutMode {
 impl LayoutMode {
     fn label(self) -> &'static str {
         match self {
+            Self::Simple => "Standard",
             Self::Workbench => "Workbench",
             Self::Analysis => "Analysis",
             Self::Focus => "Focus",
@@ -303,6 +329,7 @@ impl LayoutMode {
 
     fn word(self) -> &'static str {
         match self {
+            Self::Simple => "standard",
             Self::Workbench => "workbench",
             Self::Analysis => "analysis",
             Self::Focus => "focus",
@@ -311,18 +338,24 @@ impl LayoutMode {
 
     fn from_word(word: &str) -> Self {
         match word.trim() {
+            "workbench" => Self::Workbench,
             "analysis" => Self::Analysis,
             "focus" => Self::Focus,
-            _ => Self::Workbench,
+            _ => Self::Simple,
         }
     }
 
     fn next(self) -> Self {
         match self {
+            Self::Simple => Self::Workbench,
             Self::Workbench => Self::Analysis,
             Self::Analysis => Self::Focus,
-            Self::Focus => Self::Workbench,
+            Self::Focus => Self::Simple,
         }
+    }
+
+    fn shows_extra_tools(self) -> bool {
+        matches!(self, Self::Workbench)
     }
 }
 
@@ -477,16 +510,46 @@ enum ApiClientMode {
     RawHttp,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApiReqTab {
+    Params,
+    Headers,
+    Body,
+    Source,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApiRespTab {
+    Table,
+    Pretty,
+    Raw,
+}
+
+struct ApiResponseState {
+    ok: bool,
+    status_badge: String,
+    elapsed: String,
+    size_label: String,
+    raw_output: String,
+    pretty_output: String,
+    error: Option<String>,
+    table: Option<TablePane>,
+    pending_table: Option<Arc<TableView>>,
+}
+
 struct ApiClientState {
     mode: ApiClientMode,
+    req_tab: ApiReqTab,
+    resp_tab: ApiRespTab,
     service: &'static str,
     endpoint_index: usize,
     param_inputs: Vec<Entity<InputState>>,
     var_input: Entity<InputState>,
     http_method: crate::api_client::HttpMethod,
     http_url: Entity<InputState>,
-    http_headers: Entity<InputState>,
-    http_body: Entity<InputState>,
+    header_rows: Vec<(Entity<InputState>, Entity<InputState>)>,
+    http_body: Entity<EditorState>,
+    response: Option<ApiResponseState>,
     _subs: Vec<Subscription>,
 }
 
@@ -663,6 +726,8 @@ impl Studio {
             palette_open: false,
             palette_input,
             palette_selected: 0,
+            help_modal: None,
+            last_error: None,
             help_search,
             help_selected: None,
             workspace: None,
@@ -702,6 +767,7 @@ impl Studio {
             selected_result: 0,
             png_preset: crate::plot_export::ScalePreset::Retina2x,
             active_cell: None,
+            active_api_doc: None,
             cell_queue: VecDeque::new(),
             next_exec_count: 1,
             restoring_workspace: true,
@@ -779,6 +845,15 @@ impl Studio {
             Event::Started => {}
             Event::Output(text) => {
                 self.push_output(&text);
+                if let Some(doc_id) = self.active_api_doc {
+                    if let Some(idx) = self.doc_index(doc_id) {
+                        if let DocKind::ApiClient(api) = &mut self.docs[idx].kind {
+                            if let Some(resp) = &mut api.response {
+                                resp.raw_output.push_str(&text);
+                            }
+                        }
+                    }
+                }
                 if let Some((doc_id, cell_id)) = self.active_cell {
                     let hide_output = self.nb_cell_hides_output(doc_id, cell_id, cx);
                     if !hide_output {
@@ -811,6 +886,18 @@ impl Studio {
             }
             Event::Result(view) => {
                 self.run_history.note_result();
+                if let Some(doc_id) = self.active_api_doc {
+                    if let ResultView::Table(table_view) = &view {
+                        if let Some(idx) = self.doc_index(doc_id) {
+                            if let DocKind::ApiClient(api) = &mut self.docs[idx].kind {
+                                if let Some(resp) = &mut api.response {
+                                    resp.pending_table = Some(table_view.clone());
+                                    api.resp_tab = ApiRespTab::Table;
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some((doc_id, cell_id)) = self.active_cell {
                     if !self.nb_cell_hides_output(doc_id, cell_id, cx) {
                         if let Some(cell) = self.nb_cell_mut(doc_id, cell_id) {
@@ -847,6 +934,35 @@ impl Studio {
                 } else {
                     format!("{seconds:.2} s")
                 };
+                if let Some(doc_id) = self.active_api_doc.take() {
+                    if let Some(idx) = self.doc_index(doc_id) {
+                        if let DocKind::ApiClient(api) = &mut self.docs[idx].kind {
+                            if let Some(resp) = &mut api.response {
+                                resp.elapsed = took.clone();
+                                if let Some(err) = &error {
+                                    resp.ok = false;
+                                    resp.status_badge = "ERROR".to_string();
+                                    resp.error = Some(err.clone());
+                                    resp.size_label = crate::api_client::format_bytes(err.len());
+                                    api.resp_tab = ApiRespTab::Pretty;
+                                } else if stopped {
+                                    resp.ok = false;
+                                    resp.status_badge = "STOPPED".to_string();
+                                } else {
+                                    resp.ok = true;
+                                    resp.status_badge = "200 OK".to_string();
+                                    resp.size_label =
+                                        crate::api_client::format_bytes(resp.raw_output.len());
+                                    resp.pretty_output =
+                                        crate::api_client::pretty_format_response(&resp.raw_output);
+                                    if resp.pending_table.is_none() && resp.table.is_none() {
+                                        api.resp_tab = ApiRespTab::Pretty;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some((doc_id, cell_id)) = self.active_cell.take() {
                     let err_clone = error.clone();
                     if let Some(cell) = self.nb_cell_mut(doc_id, cell_id) {
@@ -870,16 +986,21 @@ impl Studio {
                 }
                 match error {
                     Some(message) => {
+                        let first = message.lines().next().unwrap_or("Run failed").to_string();
                         for line in message.lines() {
                             self.push_line(line, LineKind::Error);
                         }
+                        self.last_error = Some(format!("Run failed: {first}").into());
                         self.status = format!("Failed after {took}").into();
                     }
                     None if stopped => {
                         self.push_line("── stopped", LineKind::Note);
                         self.status = format!("Stopped after {took}").into();
                     }
-                    None => self.status = format!("Finished in {took}").into(),
+                    None => {
+                        self.last_error = None;
+                        self.status = format!("Finished in {took}").into();
+                    }
                 }
             }
         }
@@ -1079,21 +1200,53 @@ impl Studio {
         }
     }
 
-    fn restart_session(&mut self, _: &RestartSession, _: &mut Window, cx: &mut Context<Self>) {
+    fn restart_session(&mut self, _: &RestartSession, window: &mut Window, cx: &mut Context<Self>) {
         if self.running {
-            self.status = "Stop the active run before restarting the session".into();
-            cx.notify();
+            self.report_error("Stop the active run before restarting the session", cx);
             return;
         }
+        if self.variables.is_empty() {
+            self.perform_restart_session(cx);
+            return;
+        }
+        let count = self.variables.len();
+        let detail = format!(
+            "All {count} session {} and runtime state will be cleared.",
+            if count == 1 { "variable" } else { "variables" }
+        );
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Restart BioLang session?",
+            Some(&detail),
+            &["Restart", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(0) = answer.await {
+                let _ = this.update(cx, |this, cx| this.perform_restart_session(cx));
+            }
+        })
+        .detach();
+    }
+
+    fn perform_restart_session(&mut self, cx: &mut Context<Self>) {
         self.cell_queue.clear();
         self.active_cell = None;
         self.next_exec_count = 1;
         self.pipe_stages.clear();
         self.variables.clear();
         self.known_variables.borrow_mut().clear();
+        self.last_error = None;
         self.push_line("── session restarted", LineKind::Note);
         self.session.send(Command::Reset);
         self.status = "Session restarted".into();
+        cx.notify();
+    }
+
+    fn report_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        let msg = message.into();
+        self.last_error = Some(msg.clone().into());
+        self.status = msg.into();
         cx.notify();
     }
 
@@ -1190,30 +1343,33 @@ impl Studio {
         };
         let mut items = vec![
             cmd("Run", "Run Script / Run All Cells", "F5", "run"),
-            cmd("Run", "Run Line, Selection, or Cell", "Ctrl+Enter", "step"),
+            cmd("Run", "Run Line, Selection, or Cell", &primary_shortcut("Enter"), "step"),
             cmd("Run", "Stop Run", "Shift+F5", "stop"),
             cmd("Run", "Restart Session", "", "restart"),
             cmd("Run", "Toggle Pipe X-Ray", "", "xray"),
-            cmd("File", "New File", "Ctrl+N", "new_file"),
+            cmd("File", "New File", &primary_shortcut("N"), "new_file"),
             cmd("File", "New Notebook (.bln)", "", "new_nb"),
-            cmd("File", "Open File…", "Ctrl+O", "open_file"),
-            cmd("File", "Open Folder…", "Ctrl+Shift+O", "open_folder"),
-            cmd("File", "Save", "Ctrl+S", "save"),
-            cmd("File", "Close Tab", "Ctrl+W", "close_tab"),
+            cmd("File", "Open File…", &primary_shortcut("O"), "open_file"),
+            cmd("File", "Open Folder…", &primary_shortcut("Shift+O"), "open_folder"),
+            cmd("File", "Save", &primary_shortcut("S"), "save"),
+            cmd("File", "Close Tab", &primary_shortcut("W"), "close_tab"),
             cmd("Edit", "Format Document", "Shift+Alt+F", "format"),
-            cmd("Edit", "Find in Files", "Ctrl+Shift+F", "find_in_files"),
+            cmd("Edit", "Find in Files", &primary_shortcut("Shift+F"), "find_in_files"),
             cmd("View", "Open Genome Browser", "", "genome"),
             cmd("View", "Open Bio API Client", "", "api_client"),
             cmd("View", "Show Run History", "", "show_history"),
             cmd("Run", "Export Session Log (.bl)", "", "export_history"),
-            cmd("View", "Layout: Workbench", "", "layout_workbench"),
+            cmd("View", "Layout: Standard (4-Pane)", "", "layout_simple"),
+            cmd("View", "Layout: Workbench (All Tools)", "", "layout_workbench"),
             cmd("View", "Layout: Analysis", "", "layout_analysis"),
             cmd("View", "Layout: Focus", "", "layout_focus"),
             cmd("View", "Theme: Light", "", "theme_light"),
             cmd("View", "Theme: Dark", "", "theme_dark"),
             cmd("View", "Theme: Match System", "", "theme_system"),
-            cmd("View", "Clear Console", "Ctrl+L", "clear_console"),
+            cmd("View", "Clear Console", &primary_shortcut("L"), "clear_console"),
             cmd("View", "Clear Tables and Plots", "", "clear_results"),
+            cmd("Help", "Keyboard Shortcuts & Guide", "", "help_shortcuts"),
+            cmd("Help", "About BioLang Studio", "", "help_about"),
         ];
         for (idx, tpl) in crate::templates::TEMPLATES.iter().enumerate() {
             items.push(PaletteItem {
@@ -1369,12 +1525,13 @@ impl Studio {
                 "genome" => self.open_genome_browser(&OpenGenomeBrowser, window, cx),
                 "api_client" => self.open_api_client(&OpenApiClient, window, cx),
                 "show_history" => {
-                    if self.layout == LayoutMode::Focus {
+                    if self.layout == LayoutMode::Focus || self.layout == LayoutMode::Simple {
                         self.layout = LayoutMode::Workbench;
                     }
                     self.inspector = InspectorTab::History;
                 }
                 "export_history" => self.export_run_history(window, cx),
+                "layout_simple" => self.set_layout(LayoutMode::Simple, cx),
                 "layout_workbench" => self.set_layout(LayoutMode::Workbench, cx),
                 "layout_analysis" => self.set_layout(LayoutMode::Analysis, cx),
                 "layout_focus" => self.set_layout(LayoutMode::Focus, cx),
@@ -1383,6 +1540,12 @@ impl Studio {
                 "theme_system" => Self::set_theme(None, window, cx),
                 "clear_console" => self.clear_console(&ClearConsole, window, cx),
                 "clear_results" => self.clear_results(&ClearResults, window, cx),
+                "help_shortcuts" => {
+                    self.help_modal = Some(HelpModal::Shortcuts);
+                }
+                "help_about" => {
+                    self.help_modal = Some(HelpModal::About);
+                }
                 _ => {}
             },
         }
@@ -1984,7 +2147,9 @@ impl Studio {
                         this.git_diff.clear();
                         this.status = "Committed changes".into();
                     }
-                    Err(error) => this.status = format!("Git commit: {error}").into(),
+                    Err(error) => {
+                        this.report_error(format!("Git commit: {error}"), cx);
+                    }
                 }
                 this.git_refresh(cx);
             });
@@ -2212,7 +2377,7 @@ impl Studio {
         let (param_inputs, mut subs) = Self::build_api_param_inputs(doc_id, ep, window, cx);
         let var_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("result variable (optional)")
+                .placeholder("result variable")
                 .default_value(ep.default_var.to_string())
         });
         let http_url = cx.new(|cx| {
@@ -2220,15 +2385,22 @@ impl Studio {
                 .placeholder("https://rest.ensembl.org/info/ping?content-type=application/json")
                 .default_value("https://rest.ensembl.org/info/ping?content-type=application/json")
         });
-        let http_headers = cx.new(|cx| {
+        let hdr_k = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Accept: application/json")
-                .default_value("Accept: application/json")
+                .placeholder("Header name")
+                .default_value("Accept")
+        });
+        let hdr_v = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Header value")
+                .default_value("application/json")
         });
         let http_body = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("{\"gene\": \"TP53\"}")
+            EditorState::new(window, cx)
+                .language("json")
+                .default_value("{\n  \"gene\": \"TP53\"\n}".to_string())
         });
-        for entity in [&var_input, &http_url, &http_headers, &http_body] {
+        for entity in [&var_input, &http_url, &hdr_k, &hdr_v] {
             subs.push(cx.subscribe_in(entity, window, move |this, _, event: &InputEvent, _, cx| {
                 match event {
                     InputEvent::Change => cx.notify(),
@@ -2237,23 +2409,92 @@ impl Studio {
                 }
             }));
         }
+        subs.push(cx.subscribe_in(
+            &http_body,
+            window,
+            move |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
         self.push_doc(
             None,
             "Bio API Client",
             DocKind::ApiClient(ApiClientState {
                 mode: ApiClientMode::BioDb,
+                req_tab: ApiReqTab::Params,
+                resp_tab: ApiRespTab::Pretty,
                 service: ep.service,
                 endpoint_index: 0,
                 param_inputs,
                 var_input,
                 http_method: crate::api_client::HttpMethod::Get,
                 http_url,
-                http_headers,
+                header_rows: vec![(hdr_k, hdr_v)],
                 http_body,
+                response: None,
                 _subs: subs,
             }),
         );
         self.status = "Bio API Client opened".into();
+        cx.notify();
+    }
+
+    fn api_add_header(&mut self, doc_id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.doc_index(doc_id) else {
+            return;
+        };
+        let k = cx.new(|cx| InputState::new(window, cx).placeholder("Header name"));
+        let v = cx.new(|cx| InputState::new(window, cx).placeholder("Header value"));
+        let s1 = cx.subscribe_in(&k, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let s2 = cx.subscribe_in(&v, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        if let DocKind::ApiClient(state) = &mut self.docs[idx].kind {
+            state.header_rows.push((k, v));
+            state._subs.push(s1);
+            state._subs.push(s2);
+        }
+        cx.notify();
+    }
+
+    fn api_remove_header(&mut self, doc_id: usize, row_ix: usize, cx: &mut Context<Self>) {
+        let Some(idx) = self.doc_index(doc_id) else {
+            return;
+        };
+        if let DocKind::ApiClient(state) = &mut self.docs[idx].kind {
+            if row_ix < state.header_rows.len() {
+                state.header_rows.remove(row_ix);
+            }
+        }
+        cx.notify();
+    }
+
+    fn api_format_body_json(&mut self, doc_id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.doc_index(doc_id) else {
+            return;
+        };
+        let editor = match &self.docs[idx].kind {
+            DocKind::ApiClient(state) => state.http_body.clone(),
+            _ => return,
+        };
+        let raw = editor.read(cx).value().to_string();
+        match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(val) => {
+                if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+                    editor.update(cx, |ed, cx| ed.set_value(pretty, window, cx));
+                    self.status = "Formatted JSON body".into();
+                }
+            }
+            Err(err) => self.report_error(format!("Invalid JSON body: {err}"), cx),
+        }
         cx.notify();
     }
 
@@ -2309,7 +2550,7 @@ impl Studio {
             state.endpoint_index = endpoint_index;
             state.param_inputs = param_inputs;
             let mut subs = param_subs;
-            for entity in [&state.var_input, &state.http_url, &state.http_headers, &state.http_body] {
+            for entity in [&state.var_input, &state.http_url] {
                 subs.push(cx.subscribe_in(
                     entity,
                     window,
@@ -2320,6 +2561,24 @@ impl Studio {
                     },
                 ));
             }
+            for (k, v) in &state.header_rows {
+                for entity in [k, v] {
+                    subs.push(cx.subscribe_in(entity, window, |_, _, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            cx.notify();
+                        }
+                    }));
+                }
+            }
+            subs.push(cx.subscribe_in(
+                &state.http_body,
+                window,
+                |_, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ));
             state._subs = subs;
         }
         cx.notify();
@@ -2339,12 +2598,16 @@ impl Studio {
             }
             ApiClientMode::RawHttp => {
                 let url = state.http_url.read(cx).value().to_string();
-                let headers = state.http_headers.read(cx).value().to_string();
+                let pairs: Vec<(String, String)> = state
+                    .header_rows
+                    .iter()
+                    .map(|(k, v)| (k.read(cx).value().to_string(), v.read(cx).value().to_string()))
+                    .collect();
                 let body = state.http_body.read(cx).value().to_string();
-                crate::api_client::build_http_code(
+                crate::api_client::build_http_code_from_pairs(
                     state.http_method,
                     &url,
-                    &headers,
+                    &pairs,
                     &body,
                     &assign_var,
                 )
@@ -2378,10 +2641,24 @@ impl Studio {
         if code.trim().is_empty() {
             return;
         }
+        if let DocKind::ApiClient(state) = &mut self.docs[idx].kind {
+            state.response = Some(ApiResponseState {
+                ok: true,
+                status_badge: "SENDING…".to_string(),
+                elapsed: String::new(),
+                size_label: String::new(),
+                raw_output: String::new(),
+                pretty_output: String::new(),
+                error: None,
+                table: None,
+                pending_table: None,
+            });
+        }
         for (i, line) in code.lines().enumerate() {
             let prompt = if i == 0 { "bl> " } else { "  + " };
             self.push_line(&format!("{prompt}{line}"), LineKind::Input);
         }
+        self.active_api_doc = Some(doc_id);
         self.last_run_was_script = false;
         self.start(
             crate::run_history::RunKind::Action,
@@ -2595,7 +2872,8 @@ impl Studio {
                         this.status = format!("Added track {name}").into();
                     }
                     Err(error) => {
-                        this.status = format!("Cannot load {display_name}: {error}").into();
+                        this.report_error(format!("Cannot load {display_name}: {error}"), cx);
+                        return;
                     }
                 }
                 cx.notify();
@@ -3178,7 +3456,10 @@ impl Studio {
                             this.persist_workspace();
                             this.status = format!("Viewing {name_done}").into();
                         }
-                        Err(error) => this.status = format!("{name_done}: {error}").into(),
+                        Err(error) => {
+                            this.report_error(format!("{name_done}: {error}"), cx);
+                            return;
+                        }
                     }
                     cx.notify();
                 });
@@ -3722,7 +4003,10 @@ impl Studio {
                         };
                         this.status = format!("Viewing {name}").into();
                     }
-                    Err(error) => this.status = format!("{name}: {error}").into(),
+                    Err(error) => {
+                        this.report_error(format!("{name}: {error}"), cx);
+                        return;
+                    }
                 }
                 cx.notify();
             });
@@ -3864,23 +4148,34 @@ impl Studio {
             self.selected_result = self.results.len() - 1;
         }
         for doc in &mut self.docs {
-            let DocKind::Notebook(nb) = &mut doc.kind else {
-                continue;
-            };
-            for cell in &mut nb.cells {
-                for view in std::mem::take(&mut cell.pending) {
-                    let shown = match view {
-                        ResultView::Table(view) => Shown::Table(Self::table_pane(view, window, cx)),
-                        ResultView::Plot(svg) => Shown::Plot {
-                            image: Arc::new(Image::from_bytes(
-                                ImageFormat::Svg,
-                                svg.as_bytes().to_vec(),
-                            )),
-                            svg,
-                        },
-                    };
-                    cell.results.push(shown);
+            match &mut doc.kind {
+                DocKind::Notebook(nb) => {
+                    for cell in &mut nb.cells {
+                        for view in std::mem::take(&mut cell.pending) {
+                            let shown = match view {
+                                ResultView::Table(view) => {
+                                    Shown::Table(Self::table_pane(view, window, cx))
+                                }
+                                ResultView::Plot(svg) => Shown::Plot {
+                                    image: Arc::new(Image::from_bytes(
+                                        ImageFormat::Svg,
+                                        svg.as_bytes().to_vec(),
+                                    )),
+                                    svg,
+                                },
+                            };
+                            cell.results.push(shown);
+                        }
+                    }
                 }
+                DocKind::ApiClient(api) => {
+                    if let Some(resp) = &mut api.response {
+                        if let Some(view) = resp.pending_table.take() {
+                            resp.table = Some(Self::table_pane(view, window, cx));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -3892,6 +4187,7 @@ impl Studio {
             .active_doc()
             .map(|doc| doc.title())
             .unwrap_or_default();
+        let show_workbench = self.layout.shows_extra_tools();
 
         h_flex()
             .h(px(36.))
@@ -3903,11 +4199,27 @@ impl Studio {
             .bg(cx.theme().title_bar)
             .child(self.menu_bar.clone())
             .child(div().flex_1().text_center().text_sm().child(title))
+            .when(show_workbench, |bar| {
+                bar.child(
+                    Button::new("toolbar-api-client")
+                        .small()
+                        .ghost()
+                        .label("API Client")
+                        .tooltip("Open the Bio API Client (Bio Databases + Raw HTTP)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_api_client(&OpenApiClient, window, cx)
+                        })),
+                )
+            })
             .child(
                 Button::new("palette-open")
                     .small()
                     .ghost()
                     .label("Commands…")
+                    .tooltip(format!(
+                        "Open Command Palette & Quick Open ({})",
+                        primary_shortcut("Shift+P")
+                    ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_palette(&OpenPalette, window, cx)
                     })),
@@ -3917,6 +4229,7 @@ impl Studio {
                     .small()
                     .ghost()
                     .label(self.layout.label())
+                    .tooltip("Cycle layout: Standard (4-pane) → Workbench (all tools) → Analysis → Focus")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_layout(this.layout.next(), cx)
                     })),
@@ -3930,6 +4243,7 @@ impl Studio {
                     } else {
                         "X-Ray: Off"
                     })
+                    .tooltip("Toggle Pipe X-Ray per-stage |> row counts and timings")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_pipe_trace(&TogglePipeTrace, window, cx)
                     })),
@@ -3940,6 +4254,7 @@ impl Studio {
                         .small()
                         .danger()
                         .label("■ Stop  Shift+F5")
+                        .tooltip("Stop the running BioLang script (Shift+F5)")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.stop_run(&StopRun, window, cx)
                         })),
@@ -3948,32 +4263,65 @@ impl Studio {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match self.sidebar {
+        let visible_tabs: &[SidebarTab] = if self.layout.shows_extra_tools() {
+            &SidebarTab::ALL
+        } else {
+            &[SidebarTab::Files, SidebarTab::Examples, SidebarTab::Help]
+        };
+        let active_tab = if visible_tabs.contains(&self.sidebar) {
+            self.sidebar
+        } else {
+            SidebarTab::Files
+        };
+        let body = match active_tab {
             SidebarTab::Files => self.render_files(cx).into_any_element(),
             SidebarTab::Search => self.render_search(cx).into_any_element(),
             SidebarTab::Examples => self.render_examples(cx).into_any_element(),
             SidebarTab::Help => self.render_help(cx).into_any_element(),
             SidebarTab::Git => self.render_git(cx).into_any_element(),
         };
+        let border = cx.theme().border;
+        let pills: Vec<_> = visible_tabs
+            .iter()
+            .enumerate()
+            .map(|(ix, &tab)| {
+                let is_active = tab == active_tab;
+                let tip = match tab {
+                    SidebarTab::Files => "Workspace files and folders",
+                    SidebarTab::Search => "Search text across workspace files",
+                    SidebarTab::Examples => "Built-in BioLang example scripts and notebooks",
+                    SidebarTab::Help => "Search BioLang builtin function reference",
+                    SidebarTab::Git => "Git status, stage/unstage, diff preview, and commit",
+                };
+                let btn = Button::new(("sidebar-pill", ix))
+                    .small()
+                    .compact()
+                    .label(tab.label())
+                    .tooltip(tip);
+                let btn = if is_active { btn.primary() } else { btn.ghost() };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.sidebar = tab;
+                    if tab == SidebarTab::Git {
+                        this.git_refresh(cx);
+                    }
+                    crate::settings::save_sidebar(tab.word());
+                    cx.notify();
+                }))
+            })
+            .collect();
+
         v_flex()
             .size_full()
             .bg(cx.theme().sidebar)
             .child(
-                TabBar::new("sidebar-tabs")
-                    .selected_index(self.sidebar as usize)
-                    .on_click(cx.listener(|this, index: &usize, _, cx| {
-                        this.sidebar = SidebarTab::ALL[(*index).min(SidebarTab::ALL.len() - 1)];
-                        if this.sidebar == SidebarTab::Git {
-                            this.git_refresh(cx);
-                        }
-                        crate::settings::save_sidebar(this.sidebar.word());
-                        cx.notify();
-                    }))
-                    .children(
-                        SidebarTab::ALL
-                            .iter()
-                            .map(|tab| Tab::new().label(tab.label())),
-                    ),
+                h_flex()
+                    .flex_wrap()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .children(pills),
             )
             .child(div().flex_1().min_h_0().child(body))
     }
@@ -4551,6 +4899,7 @@ impl Studio {
                                         .small()
                                         .danger()
                                         .label("■ Stop  Shift+F5")
+                                        .tooltip("Stop running script (Shift+F5)")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.stop_run(&StopRun, window, cx)
                                         }))
@@ -4559,6 +4908,7 @@ impl Studio {
                                         .small()
                                         .primary()
                                         .label("▶ Run  F5")
+                                        .tooltip("Run entire script in the active BioLang session (F5)")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.run_script(&RunScript, window, cx)
                                         }))
@@ -4567,7 +4917,11 @@ impl Studio {
                                     Button::new("editor-step")
                                         .small()
                                         .ghost()
-                                        .label("▶ Step  Ctrl+Enter")
+                                        .label(format!("▶ Step  {}", primary_shortcut("Enter")))
+                                        .tooltip(format!(
+                                            "Run selection or current statement and advance ({})",
+                                            primary_shortcut("Enter")
+                                        ))
                                         .disabled(running)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.run_selection(&RunSelection, window, cx)
@@ -4580,6 +4934,7 @@ impl Studio {
                                             .small()
                                             .ghost()
                                             .label("Format")
+                                            .tooltip("Format BioLang script (Shift+Alt+F)")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.format_document(&FormatDocument, window, cx)
                                             })),
@@ -4590,6 +4945,7 @@ impl Studio {
                                         .small()
                                         .ghost()
                                         .label(if is_dirty { "Save •" } else { "Save" })
+                                        .tooltip(format!("Save file ({})", primary_shortcut("S")))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.save_file(&SaveFile, window, cx)
                                         })),
@@ -5814,12 +6170,16 @@ impl Studio {
         let muted = theme.muted_foreground;
         let muted_bg = theme.muted;
         let title_bg = theme.title_bar;
+        let primary = theme.primary;
+        let danger = theme.danger;
         let mono = theme.mono_font_family.clone();
 
         let code = self.api_generated_code(state, cx);
         let code_copy = code.clone();
         let running = self.running;
         let mode = state.mode;
+        let req_tab = state.req_tab;
+        let resp_tab = state.resp_tab;
         let current_service = state.service;
         let current_ep_idx = state.endpoint_index;
         let ep = &crate::api_client::ENDPOINTS[current_ep_idx];
@@ -5833,7 +6193,10 @@ impl Studio {
                     .first()
                     .map(|(idx, _)| *idx)
                     .unwrap_or(0);
-                let btn = Button::new(("api-svc", doc_id * 100 + i)).small().label(svc);
+                let btn = Button::new(("api-svc", doc_id * 100 + i))
+                    .small()
+                    .compact()
+                    .label(svc);
                 let btn = if is_active { btn.primary() } else { btn.ghost() };
                 btn.on_click(cx.listener(move |this, _, window, cx| {
                     this.api_select_endpoint(doc_id, first_ep, window, cx)
@@ -5847,7 +6210,9 @@ impl Studio {
                 let is_active = idx == current_ep_idx;
                 let btn = Button::new(("api-ep", doc_id * 1000 + idx))
                     .small()
-                    .label(item.title);
+                    .compact()
+                    .label(item.title)
+                    .tooltip(item.description);
                 let btn = if is_active { btn.primary() } else { btn.ghost() };
                 btn.on_click(cx.listener(move |this, _, window, cx| {
                     this.api_select_endpoint(doc_id, idx, window, cx)
@@ -5861,6 +6226,11 @@ impl Studio {
             .enumerate()
             .filter_map(|(ix, spec)| {
                 let input = state.param_inputs.get(ix)?.clone();
+                let kind_tag = match spec.kind {
+                    crate::api_client::ParamKind::Text => "str",
+                    crate::api_client::ParamKind::Int => "int",
+                    crate::api_client::ParamKind::StringList => "list",
+                };
                 let label = if spec.optional {
                     format!("{} (optional)", spec.label)
                 } else {
@@ -5868,33 +6238,464 @@ impl Studio {
                 };
                 Some(
                     h_flex()
-                        .gap_3()
+                        .gap_2()
                         .items_center()
                         .child(
                             div()
-                                .w(px(190.))
+                                .w(px(180.))
                                 .flex_none()
                                 .text_xs()
                                 .text_color(muted)
                                 .child(label),
+                        )
+                        .child(
+                            div()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(muted_bg)
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(muted)
+                                .child(kind_tag),
                         )
                         .child(div().flex_1().child(Input::new(&input).small())),
                 )
             })
             .collect();
 
+        let header_rows: Vec<_> = state
+            .header_rows
+            .iter()
+            .enumerate()
+            .map(|(row_ix, (k, v))| {
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(px(180.)).child(Input::new(k).small()))
+                    .child(div().flex_1().child(Input::new(v).small()))
+                    .child(
+                        Button::new(("api-hdr-del", doc_id * 1000 + row_ix))
+                            .small()
+                            .ghost()
+                            .label("×")
+                            .tooltip("Remove header")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.api_remove_header(doc_id, row_ix, cx)
+                            })),
+                    )
+            })
+            .collect();
+        let header_count = state.header_rows.len();
+
         let http_method = state.http_method;
         let http_url = state.http_url.clone();
-        let http_headers = state.http_headers.clone();
         let http_body = state.http_body.clone();
         let var_input = state.var_input.clone();
 
-        v_flex()
+        // Request sub-tabs (Postman-style: Params | Headers | Body | BioLang Source)
+        let req_tabs: Vec<_> = [
+            (ApiReqTab::Params, "Params".to_string()),
+            (ApiReqTab::Headers, format!("Headers ({header_count})")),
+            (ApiReqTab::Body, "Body".to_string()),
+            (ApiReqTab::Source, "BioLang Source".to_string()),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(ix, (tab, label))| {
+            let btn = Button::new(("api-req-tab", doc_id * 10 + ix))
+                .small()
+                .compact()
+                .label(label);
+            let btn = if req_tab == tab {
+                btn.primary()
+            } else {
+                btn.ghost()
+            };
+            btn.on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(idx) = this.doc_index(doc_id) {
+                    if let DocKind::ApiClient(s) = &mut this.docs[idx].kind {
+                        s.req_tab = tab;
+                        cx.notify();
+                    }
+                }
+            }))
+        })
+        .collect();
+
+        let request_pane = v_flex()
             .size_full()
             .child(
                 h_flex()
                     .px_3()
                     .py_1()
+                    .gap_1()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .children(req_tabs)
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .child(crate::api_client::env_status_line()),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("api-req-body", doc_id))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .child(match req_tab {
+                        ApiReqTab::Params => v_flex()
+                            .gap_2()
+                            .when(mode == ApiClientMode::BioDb, |col| {
+                                col.child(h_flex().flex_wrap().gap_1().children(service_buttons))
+                                    .child(h_flex().flex_wrap().gap_1().children(endpoint_buttons))
+                                    .child(
+                                        v_flex()
+                                            .p_2()
+                                            .gap_2()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(border)
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .child(ep.title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_1()
+                                                            .rounded_sm()
+                                                            .bg(muted_bg)
+                                                            .font_family(mono.clone())
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child(ep.builtin),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child(ep.description),
+                                                    ),
+                                            )
+                                            .when(param_rows.is_empty(), |card| {
+                                                card.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child("No parameters required — click ▶ Send."),
+                                                )
+                                            })
+                                            .children(param_rows),
+                                    )
+                            })
+                            .when(mode == ApiClientMode::RawHttp, |col| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Enter the target URL in the request bar above. Use the Headers and Body tabs for HTTP headers and POST JSON payloads, or switch to BioLang Source to inspect/export the generated call."),
+                                )
+                            })
+                            .into_any_element(),
+                        ApiReqTab::Headers => v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("HTTP Request Headers (used in Raw HTTP mode)"),
+                                    )
+                                    .child(
+                                        Button::new(("api-hdr-add", doc_id))
+                                            .small()
+                                            .ghost()
+                                            .label("+ Add Header")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.api_add_header(doc_id, window, cx)
+                                            })),
+                                    ),
+                            )
+                            .children(header_rows)
+                            .into_any_element(),
+                        ApiReqTab::Body => v_flex()
+                            .gap_2()
+                            .h(px(170.))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Raw JSON / Text Payload (sent on HTTP POST)"),
+                                    )
+                                    .child(
+                                        Button::new(("api-fmt-json", doc_id))
+                                            .small()
+                                            .ghost()
+                                            .label("Format JSON")
+                                            .tooltip("Pretty-print JSON request body")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.api_format_body_json(doc_id, window, cx)
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(border)
+                                    .child(Editor::new(&http_body).h_full().bordered(false)),
+                            )
+                            .into_any_element(),
+                        ApiReqTab::Source => v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Reproducible BioLang code generated from this request"),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        Button::new(("api-copy", doc_id))
+                                            .small()
+                                            .ghost()
+                                            .label("Copy Code")
+                                            .tooltip("Copy BioLang code to clipboard")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui_kit::ClipboardItem::new_string(
+                                                        code_copy.clone(),
+                                                    ),
+                                                );
+                                                this.status = "Copied BioLang API snippet".into();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("api-insert", doc_id))
+                                            .small()
+                                            .primary()
+                                            .label("Open as Script (.bl)")
+                                            .tooltip("Open this BioLang snippet in a new script tab")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.api_insert_script(doc_id, window, cx)
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .p_3()
+                                    .rounded_sm()
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(border)
+                                    .font_family(mono.clone())
+                                    .text_sm()
+                                    .child(code),
+                            )
+                            .into_any_element(),
+                    }),
+            );
+
+        // Response pane (Postman-style: Status + Time + Size + Table/Pretty/Raw)
+        let response_pane = match &state.response {
+            None => v_flex()
+                .size_full()
+                .child(panel_heading("Response", cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .p_4()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("Click ▶ Send to execute this request. Tabular results appear in Table view; JSON and record responses appear formatted in Pretty / Raw views."),
+                )
+                .into_any_element(),
+            Some(resp) => {
+                let badge_color = if resp.ok { primary } else { danger };
+                let has_table = resp.table.is_some();
+                let resp_tabs: Vec<_> = [
+                    (ApiRespTab::Table, if has_table { "Table ✓" } else { "Table" }),
+                    (ApiRespTab::Pretty, "Pretty"),
+                    (ApiRespTab::Raw, "Raw"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(ix, (tab, label))| {
+                    let btn = Button::new(("api-resp-tab", doc_id * 10 + ix))
+                        .small()
+                        .compact()
+                        .label(label);
+                    let btn = if resp_tab == tab {
+                        btn.primary()
+                    } else {
+                        btn.ghost()
+                    };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(idx) = this.doc_index(doc_id) {
+                            if let DocKind::ApiClient(s) = &mut this.docs[idx].kind {
+                                s.resp_tab = tab;
+                                cx.notify();
+                            }
+                        }
+                    }))
+                })
+                .collect();
+
+                let copy_payload = if let Some(err) = &resp.error {
+                    err.clone()
+                } else if resp_tab == ApiRespTab::Pretty && !resp.pretty_output.is_empty() {
+                    resp.pretty_output.clone()
+                } else {
+                    resp.raw_output.clone()
+                };
+
+                let resp_body = if let Some(err) = &resp.error {
+                    div()
+                        .id(("api-resp-err", doc_id))
+                        .size_full()
+                        .overflow_y_scroll()
+                        .p_3()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .text_color(danger)
+                        .child(err.clone())
+                        .into_any_element()
+                } else {
+                    match resp_tab {
+                        ApiRespTab::Table => match &resp.table {
+                            Some(pane) => DataTable::new(&pane.state)
+                                .stripe(true)
+                                .into_any_element(),
+                            None => div()
+                                .p_3()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("This response is not a table — switch to Pretty or Raw to inspect it.")
+                                .into_any_element(),
+                        },
+                        ApiRespTab::Pretty => div()
+                            .id(("api-resp-pretty", doc_id))
+                            .size_full()
+                            .overflow_y_scroll()
+                            .p_3()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .child(if resp.pretty_output.is_empty() {
+                                resp.raw_output.clone()
+                            } else {
+                                resp.pretty_output.clone()
+                            })
+                            .into_any_element(),
+                        ApiRespTab::Raw => div()
+                            .id(("api-resp-raw", doc_id))
+                            .size_full()
+                            .overflow_y_scroll()
+                            .p_3()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .child(resp.raw_output.clone())
+                            .into_any_element(),
+                    }
+                };
+
+                v_flex()
+                    .size_full()
+                    .child(
+                        h_flex()
+                            .px_3()
+                            .py_1()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(border)
+                            .bg(title_bg)
+                            .children(resp_tabs)
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .rounded_sm()
+                                    .bg(badge_color.opacity(0.18))
+                                    .text_xs()
+                                    .font_family(mono.clone())
+                                    .text_color(badge_color)
+                                    .child(resp.status_badge.clone()),
+                            )
+                            .when(!resp.elapsed.is_empty(), |bar| {
+                                bar.child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_color(muted)
+                                        .child(resp.elapsed.clone()),
+                                )
+                            })
+                            .when(!resp.size_label.is_empty(), |bar| {
+                                bar.child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_color(muted)
+                                        .child(resp.size_label.clone()),
+                                )
+                            })
+                            .child(
+                                Button::new(("api-resp-copy", doc_id))
+                                    .small()
+                                    .ghost()
+                                    .label("Copy")
+                                    .tooltip("Copy response output to clipboard")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(
+                                            gpui_kit::ClipboardItem::new_string(
+                                                copy_payload.clone(),
+                                            ),
+                                        );
+                                        this.status = "Response copied to clipboard".into();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().flex_1().min_h_0().child(resp_body))
+                    .into_any_element()
+            }
+        };
+
+        v_flex()
+            .size_full()
+            .child(
+                // Top Postman-style Request Bar
+                h_flex()
+                    .px_3()
+                    .py_1p5()
                     .gap_2()
                     .items_center()
                     .border_b_1()
@@ -5903,7 +6704,9 @@ impl Studio {
                     .child({
                         let btn = Button::new(("api-mode-bio", doc_id))
                             .small()
-                            .label("Bio Databases");
+                            .compact()
+                            .label("Bio DB")
+                            .tooltip("Query BioLang's typed bioinformatics database clients");
                         let btn = if mode == ApiClientMode::BioDb {
                             btn.primary()
                         } else {
@@ -5921,7 +6724,9 @@ impl Studio {
                     .child({
                         let btn = Button::new(("api-mode-http", doc_id))
                             .small()
-                            .label("Raw HTTP");
+                            .compact()
+                            .label("HTTP")
+                            .tooltip("Send raw HTTP GET/POST requests via http_get / http_post");
                         let btn = if mode == ApiClientMode::RawHttp {
                             btn.primary()
                         } else {
@@ -5936,260 +6741,92 @@ impl Studio {
                             }
                         }))
                     })
-                    .child(div().flex_1())
+                    .when(mode == ApiClientMode::RawHttp, |bar| {
+                        bar.child(
+                            Button::new(("api-http-method", doc_id))
+                                .small()
+                                .compact()
+                                .secondary()
+                                .label(http_method.label())
+                                .tooltip("Toggle HTTP method between GET and POST")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(idx) = this.doc_index(doc_id) {
+                                        if let DocKind::ApiClient(s) = &mut this.docs[idx].kind {
+                                            s.http_method = s.http_method.toggle();
+                                            cx.notify();
+                                        }
+                                    }
+                                })),
+                        )
+                        .child(div().flex_1().child(Input::new(&http_url).small()))
+                    })
+                    .when(mode == ApiClientMode::BioDb, |bar| {
+                        bar.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(bg)
+                                .border_1()
+                                .border_color(border)
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .child(format!("{} · {}()", ep.service, ep.builtin)),
+                        )
+                    })
+                    .child(div().text_xs().text_color(muted).child("as"))
+                    .child(div().w(px(110.)).child(Input::new(&var_input).small()))
                     .child(
-                        div()
-                            .text_xs()
-                            .font_family(mono.clone())
-                            .text_color(muted)
-                            .child(crate::api_client::env_status_line()),
+                        Button::new(("api-run", doc_id))
+                            .small()
+                            .primary()
+                            .loading(running && self.active_api_doc == Some(doc_id))
+                            .disabled(running)
+                            .label("▶ Send")
+                            .tooltip("Execute request in BioLang session and show response below")
+                            .on_click(cx.listener(move |this, _, _, cx| this.api_run(doc_id, cx))),
                     )
                     .child(
                         Button::new(("api-clear-cache", doc_id))
                             .small()
                             .ghost()
                             .label("Clear Cache")
+                            .tooltip("Clear cached disk responses from ~/.biolang/cache/apis")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.status = match crate::api_client::clear_disk_cache() {
-                                    Ok(n) => format!("Cleared {n} cached API response(s)").into(),
-                                    Err(err) => format!("Cannot clear cache: {err}").into(),
-                                };
+                                match crate::api_client::clear_disk_cache() {
+                                    Ok(n) => {
+                                        this.status =
+                                            format!("Cleared {n} cached API response(s)").into();
+                                    }
+                                    Err(err) => {
+                                        this.report_error(format!("Cannot clear cache: {err}"), cx);
+                                        return;
+                                    }
+                                }
                                 cx.notify();
                             })),
                     ),
             )
             .child(
-                div()
-                    .id(("api-scroll", doc_id))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(
-                        v_flex()
-                            .p_4()
-                            .gap_3()
-                            .when(mode == ApiClientMode::BioDb, |col| {
-                                col.child(
-                                    v_flex()
-                                        .gap_1()
-                                        .child(div().text_xs().text_color(muted).child("Database"))
-                                        .child(h_flex().flex_wrap().gap_1().children(service_buttons)),
-                                )
-                                .child(
-                                    v_flex()
-                                        .gap_1()
-                                        .child(div().text_xs().text_color(muted).child("Endpoint"))
-                                        .child(h_flex().flex_wrap().gap_1().children(endpoint_buttons)),
-                                )
-                                .child(
-                                    v_flex()
-                                        .p_3()
-                                        .gap_2()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(border)
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .child(ep.title),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .rounded_sm()
-                                                        .bg(muted_bg)
-                                                        .text_xs()
-                                                        .font_family(mono.clone())
-                                                        .text_color(muted)
-                                                        .child(ep.builtin),
-                                                ),
-                                        )
-                                        .child(div().text_xs().text_color(muted).child(ep.description))
-                                        .children(param_rows),
-                                )
-                            })
-                            .when(mode == ApiClientMode::RawHttp, |col| {
-                                col.child(
-                                    v_flex()
-                                        .p_3()
-                                        .gap_2()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(border)
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(
-                                                    Button::new(("api-http-method", doc_id))
-                                                        .small()
-                                                        .primary()
-                                                        .label(http_method.label())
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if let Some(idx) =
-                                                                    this.doc_index(doc_id)
-                                                                {
-                                                                    if let DocKind::ApiClient(s) =
-                                                                        &mut this.docs[idx].kind
-                                                                    {
-                                                                        s.http_method =
-                                                                            s.http_method.toggle();
-                                                                        cx.notify();
-                                                                    }
-                                                                }
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .child(Input::new(&http_url).small()),
-                                                ),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .gap_3()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .w(px(120.))
-                                                        .flex_none()
-                                                        .text_xs()
-                                                        .text_color(muted)
-                                                        .child("Headers (Key: Val)"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .child(Input::new(&http_headers).small()),
-                                                ),
-                                        )
-                                        .when(
-                                            http_method == crate::api_client::HttpMethod::Post,
-                                            |card| {
-                                                card.child(
-                                                    h_flex()
-                                                        .gap_3()
-                                                        .items_center()
-                                                        .child(
-                                                            div()
-                                                                .w(px(120.))
-                                                                .flex_none()
-                                                                .text_xs()
-                                                                .text_color(muted)
-                                                                .child("POST Body"),
-                                                        )
-                                                        .child(
-                                                            div().flex_1().child(
-                                                                Input::new(&http_body).small(),
-                                                            ),
-                                                        ),
-                                                )
-                                            },
-                                        ),
-                                )
-                            })
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .w(px(190.))
-                                            .flex_none()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("Assign to variable (optional)"),
-                                    )
-                                    .child(div().w(px(220.)).child(Input::new(&var_input).small()))
-                                    .child(div().flex_1()),
-                            )
-                            .child(
-                                v_flex()
-                                    .p_3()
-                                    .gap_2()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(border)
-                                    .bg(muted_bg.opacity(0.25))
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child("Generated BioLang"),
-                                            )
-                                            .child(div().flex_1())
-                                            .child(
-                                                Button::new(("api-copy", doc_id))
-                                                    .small()
-                                                    .ghost()
-                                                    .label("Copy Code")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            cx.write_to_clipboard(
-                                                                gpui_kit::ClipboardItem::new_string(
-                                                                    code_copy.clone(),
-                                                                ),
-                                                            );
-                                                            this.status =
-                                                                "Copied BioLang API snippet".into();
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new(("api-insert", doc_id))
-                                                    .small()
-                                                    .ghost()
-                                                    .label("Open as Script")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.api_insert_script(
-                                                                doc_id, window, cx,
-                                                            )
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new(("api-run", doc_id))
-                                                    .small()
-                                                    .primary()
-                                                    .disabled(running)
-                                                    .label("▶ Run in Session")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.api_run(doc_id, cx)
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .p_2()
-                                            .rounded_sm()
-                                            .bg(bg)
-                                            .border_1()
-                                            .border_color(border)
-                                            .font_family(mono)
-                                            .text_sm()
-                                            .child(code),
-                                    ),
-                            ),
-                    ),
+                div().flex_1().min_h_0().child(
+                    v_resizable(("api-split", doc_id))
+                        .child(resizable_panel().size(px(290.)).child(request_pane))
+                        .child(resizable_panel().child(response_pane)),
+                ),
             )
     }
 
     fn render_bottom_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.layout.shows_extra_tools() {
+            return v_flex()
+                .size_full()
+                .child(panel_heading("Console", cx))
+                .child(div().flex_1().min_h_0().child(self.render_console(cx)))
+                .into_any_element();
+        }
         let selected = match self.bottom_tab {
             BottomTab::Console => 0,
             BottomTab::Terminal => 1,
@@ -6219,6 +6856,7 @@ impl Studio {
                     .child(Tab::new().label(term_label)),
             )
             .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
     }
 
     fn render_terminal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6374,18 +7012,24 @@ impl Studio {
     }
 
     fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_history = self.layout.shows_extra_tools();
         let alert = self.pipe_stages.iter().any(|s| s.failed || s.emptied);
         let xray_label = if alert {
             format!("Pipe X-Ray ({}) !", self.pipe_stages.len())
         } else {
             format!("Pipe X-Ray ({})", self.pipe_stages.len())
         };
-        let selected = match self.inspector {
+        let active = if !show_history && self.inspector == InspectorTab::History {
+            InspectorTab::Variables
+        } else {
+            self.inspector
+        };
+        let selected = match active {
             InspectorTab::Variables => 0,
             InspectorTab::PipeXRay => 1,
             InspectorTab::History => 2,
         };
-        let body = match self.inspector {
+        let body = match active {
             InspectorTab::Variables => self.render_variables(cx).into_any_element(),
             InspectorTab::PipeXRay => self.render_pipe_xray(cx).into_any_element(),
             InspectorTab::History => self.render_run_history(cx).into_any_element(),
@@ -6405,7 +7049,9 @@ impl Studio {
                     }))
                     .child(Tab::new().label(format!("Variables ({})", self.variables.len())))
                     .child(Tab::new().label(xray_label))
-                    .child(Tab::new().label(format!("History ({})", self.run_history.len()))),
+                    .when(show_history, |bar| {
+                        bar.child(Tab::new().label(format!("History ({})", self.run_history.len())))
+                    }),
             )
             .child(div().flex_1().min_h_0().child(body))
     }
@@ -7391,6 +8037,170 @@ impl Studio {
             )
     }
 
+    fn render_help_modal(&self, kind: HelpModal, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let mono = theme.mono_font_family.clone();
+
+        let (title, body) = match kind {
+            HelpModal::Shortcuts => {
+                let rows = vec![
+                    ("Run script / all cells", "F5".to_string()),
+                    ("Run selection / step statement", primary_shortcut("Enter")),
+                    ("Stop running script", "Shift+F5".to_string()),
+                    ("Command Palette & Quick Open", primary_shortcut("Shift+P")),
+                    ("Find in workspace files", primary_shortcut("Shift+F")),
+                    ("Go to definition", format!("F12 / {}+Click", primary_mod())),
+                    ("Hover documentation", primary_shortcut("K")),
+                    ("Autocomplete", "Ctrl+Space".to_string()),
+                    ("Format document", "Shift+Alt+F".to_string()),
+                    ("Save / Open / Open Folder", format!("{} / {} / {}", primary_shortcut("S"), primary_shortcut("O"), primary_shortcut("Shift+O"))),
+                    ("New file / Close tab", format!("{} / {}", primary_shortcut("N"), primary_shortcut("W"))),
+                    ("Clear console", primary_shortcut("L")),
+                ];
+                let list = v_flex()
+                    .gap_1p5()
+                    .children(rows.into_iter().map(|(action, key)| {
+                        h_flex()
+                            .justify_between()
+                            .gap_4()
+                            .text_sm()
+                            .child(action)
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(key),
+                            )
+                    }))
+                    .child(
+                        div()
+                            .pt_2()
+                            .mt_2()
+                            .border_t_1()
+                            .border_color(border)
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Getting started: open Examples in the left sidebar or use File → New Bio Project… to scaffold a runnable genomics workspace. Switch layouts in the top-right bar to reveal Workbench tools (Git, Search, Run Command, History, Bio API Client)."),
+                    )
+                    .into_any_element();
+                ("Keyboard Shortcuts & Getting Started", list)
+            }
+            HelpModal::About => {
+                let info = v_flex()
+                    .gap_2()
+                    .text_sm()
+                    .child("BioLang Studio — Native GPUI desktop IDE for BioLang.")
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .child(format!(
+                                "Studio v{} · BioLang v1.7.2 · Embedded native session",
+                                env!("CARGO_PKG_VERSION")
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Includes Pipe X-Ray, Bio File Viewer (VCF/BED/GFF/FASTA/FASTQ/SAM/BAM/bigWig), Column Stats & Scatter/Volcano Quick-Plots, .bln Notebooks, Multi-Track Genome Browser, and Bio API Client."),
+                    )
+                    .into_any_element();
+                ("About BioLang Studio", info)
+            }
+        };
+
+        div()
+            .id("help-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui_kit::black().opacity(0.35))
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(80.))
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.help_modal = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("help-modal-card")
+                    .w(px(520.))
+                    .rounded_lg()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .shadow_lg()
+                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        h_flex()
+                            .px_4()
+                            .py_2()
+                            .justify_between()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .child(
+                                Button::new("help-modal-close")
+                                    .small()
+                                    .ghost()
+                                    .label("×")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.help_modal = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().p_4().child(body)),
+            )
+    }
+
+    fn render_error_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let message = self.last_error.clone()?;
+        let danger = cx.theme().danger;
+        Some(
+            h_flex()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .border_t_1()
+                .border_color(danger.opacity(0.5))
+                .bg(danger.opacity(0.12))
+                .text_xs()
+                .text_color(danger)
+                .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Error:"))
+                .child(div().flex_1().min_w_0().truncate().child(message))
+                .child(
+                    Button::new("dismiss-error")
+                        .small()
+                        .ghost()
+                        .label("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.last_error = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let folder = self
             .workspace
@@ -7456,6 +8266,17 @@ impl Render for Studio {
             .on_action(cx.listener(Self::toggle_pipe_trace))
             .on_action(cx.listener(Self::open_genome_browser))
             .on_action(cx.listener(Self::open_api_client))
+            .on_action(cx.listener(|this, _: &ShowShortcuts, _, cx| {
+                this.help_modal = Some(HelpModal::Shortcuts);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowAbout, _, cx| {
+                this.help_modal = Some(HelpModal::About);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ModeSimple, _, cx| {
+                this.set_layout(LayoutMode::Simple, cx)
+            }))
             .on_action(cx.listener(|this, _: &ModeWorkbench, _, cx| {
                 this.set_layout(LayoutMode::Workbench, cx)
             }))
@@ -7484,10 +8305,10 @@ impl Render for Studio {
             .child(self.render_toolbar(cx))
             .child(
                 div().flex_1().min_h_0().child(match self.layout {
-                    LayoutMode::Workbench => h_resizable("columns-workbench")
+                    LayoutMode::Simple | LayoutMode::Workbench => h_resizable("columns-workbench")
                         .child(
                             resizable_panel()
-                                .size(px(235.))
+                                .size(px(260.))
                                 .child(self.render_sidebar(cx)),
                         )
                         .child(
@@ -7571,9 +8392,13 @@ impl Render for Studio {
                         .into_any_element(),
                 }),
             )
+            .when_some(self.render_error_banner(cx), |root, banner| root.child(banner))
             .child(self.render_status(cx))
             .when(self.palette_open, |root| {
                 root.child(self.render_palette(cx))
+            })
+            .when_some(self.help_modal, |root, modal| {
+                root.child(self.render_help_modal(modal, cx))
             })
     }
 }
@@ -7679,6 +8504,18 @@ fn table_caption(view: &TableView, shown: usize) -> String {
 /// `offset` falls mid-character). Columns count UTF-16 code units.
 fn position_of(source: &str, offset: usize) -> Position {
     crate::offsets::position_of_byte(source, offset)
+}
+
+fn primary_mod() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    }
+}
+
+fn primary_shortcut(key: &str) -> String {
+    format!("{}+{key}", primary_mod())
 }
 
 fn file_name(path: &Path) -> String {

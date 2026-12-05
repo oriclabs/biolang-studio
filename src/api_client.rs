@@ -508,6 +508,47 @@ fn quote_str(s: &str) -> String {
     out
 }
 
+/// Build an executable `http_get(...)` or `http_post(...)` BioLang call from
+/// structured `(key, value)` header rows.
+pub fn build_http_code_from_pairs(
+    method: HttpMethod,
+    url: &str,
+    headers: &[(String, String)],
+    body_text: &str,
+    assign_var: &str,
+) -> String {
+    let lines: String = headers
+        .iter()
+        .filter(|(k, _)| !k.trim().is_empty())
+        .map(|(k, v)| format!("{}: {}", k.trim(), v.trim()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    build_http_code(method, url, &lines, body_text, assign_var)
+}
+
+/// Format raw API response output for the Postman-style "Pretty" tab.
+/// Pretty-prints valid JSON; otherwise returns trimmed structured output.
+pub fn pretty_format_response(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Ok(pretty) = serde_json::to_string_pretty(&json) {
+            return pretty;
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Format payload byte length for the Postman-style response status bar.
+pub fn format_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 /// Safe environment summary (never exposes key values).
 pub fn env_status_line() -> String {
     let cache = match std::env::var("BIOLANG_API_CACHE") {
