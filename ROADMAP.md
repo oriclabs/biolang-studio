@@ -52,10 +52,13 @@ modes.
   run any action, switch open tabs, or open workspace files from the keyboard.
 - **Restart Session** (`Run > Restart Session`) for a clean reproducible slate,
   filtered/sorted **`Export…`** (CSV/TSV) on every viewed or result table,
-  one-click **`Plot`** histograms and top-value bar charts directly from the
-  Column Stats drawer, and a **Run History** inspector tab (`Variables | Pipe
-  X-Ray | History`) with status, timings, one-click `Re-run`, `Copy`, and
-  reproducible `Export .bl` session log export.
+  one-click **`Plot`** histograms, top-value bar charts, 2D **`Scatter`**
+  plots (with Pearson `r`), and **`Volcano`** (`-log10(Y)` with `p=0.05`
+  threshold & auto-detected `log2FC`/`padj` axes) directly from the Column
+  Stats drawer, **New Bio Project…** starter templates (RNA-seq DE, Variant QC,
+  Sequence QC, Minimal Pipeline), and a **Run History** inspector tab
+  (`Variables | Pipe X-Ray | History`) with status, timings, one-click `Re-run`,
+  `Copy`, and reproducible `Export .bl` session log export.
 - Workspace **Find in Files** (`Ctrl+Shift+F` / `Search` sidebar tab): case
   toggle, bounded recursive scan across editable files, and click-to-jump to
   exact line & column.

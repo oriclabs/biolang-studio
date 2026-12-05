@@ -12,6 +12,7 @@ pub enum PaletteTarget {
     File(PathBuf),
     Symbol { line: usize, col: usize },
     NotebookCell(usize),
+    Template(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

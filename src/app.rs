@@ -45,6 +45,7 @@ gpui_kit::actions!(
         OpenFolder,
         NewFile,
         NewNotebook,
+        NewBioProject,
         CloseTab,
         FormatDocument,
         FindInFiles,
@@ -86,6 +87,7 @@ pub fn menus() -> Vec<Menu> {
             vec![
                 MenuItem::action("New File", NewFile),
                 MenuItem::action("New Notebook", NewNotebook),
+                MenuItem::action("New Bio Project…", NewBioProject),
                 MenuItem::action("Open File…", OpenFile),
                 MenuItem::action("Open Folder…", OpenFolder),
                 MenuItem::separator(),
@@ -1110,6 +1112,56 @@ impl Studio {
         cx.notify();
     }
 
+    fn new_bio_project(&mut self, _: &NewBioProject, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = true;
+        self.palette_selected = 0;
+        self.palette_input.update(cx, |input, cx| {
+            input.set_value("New Project:", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn scaffold_project(
+        &mut self,
+        template_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(template) = crate::templates::TEMPLATES.get(template_index) else {
+            return;
+        };
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(format!("Choose folder for {}", template.name).into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(parent) = paths.into_iter().next() else {
+                return;
+            };
+            let dest = parent.join(format!("biolang-{}", template.id));
+            let res = crate::templates::scaffold(template, &dest);
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(entry) => {
+                    this.set_workspace(dest, cx);
+                    this.open_path(&entry, false, window, cx);
+                    this.status = format!("Created {} project", template.name).into();
+                    cx.notify();
+                }
+                Err(error) => {
+                    this.status = format!("Cannot create project: {error}").into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn close_palette(&mut self, _: &ClosePalette, _: &mut Window, cx: &mut Context<Self>) {
         if self.palette_open {
             self.palette_open = false;
@@ -1156,6 +1208,14 @@ impl Studio {
             cmd("View", "Clear Console", "Ctrl+L", "clear_console"),
             cmd("View", "Clear Tables and Plots", "", "clear_results"),
         ];
+        for (idx, tpl) in crate::templates::TEMPLATES.iter().enumerate() {
+            items.push(PaletteItem {
+                category: "Project",
+                label: format!("New Project: {}", tpl.name),
+                shortcut: String::new(),
+                target: PaletteTarget::Template(idx),
+            });
+        }
         // Symbols in the active script or notebook (filterable with `@`).
         if let Some(doc) = self.active_doc() {
             match &doc.kind {
@@ -1284,6 +1344,7 @@ impl Studio {
                     }
                 }
             }
+            PaletteTarget::Template(idx) => self.scaffold_project(idx, window, cx),
             PaletteTarget::Command(id) => match id {
                 "run" => self.run_script(&RunScript, window, cx),
                 "step" => self.run_selection(&RunSelection, window, cx),
@@ -1525,6 +1586,53 @@ impl Studio {
         };
         let Some((title, svg)) = crate::table_stats::quick_plot_svg(&view, &order, col_ix) else {
             self.status = "Column has no non-missing values to plot".into();
+            cx.notify();
+            return;
+        };
+        let image = Arc::new(Image::from_bytes(
+            ImageFormat::Svg,
+            svg.as_bytes().to_vec(),
+        ));
+        self.results.push(Shown::Plot {
+            svg: svg.into(),
+            image,
+        });
+        if self.results.len() > MAX_RESULTS {
+            let excess = self.results.len() - MAX_RESULTS;
+            self.results.drain(..excess);
+        }
+        self.selected_result = self.results.len() - 1;
+        if self.layout == LayoutMode::Focus {
+            self.layout = LayoutMode::Analysis;
+        }
+        self.status = format!("Plotted {title} ({} rows)", group_thousands(order.len())).into();
+        cx.notify();
+    }
+
+    fn quick_scatter_plot(
+        &mut self,
+        table_state: Entity<TableState<Grid>>,
+        neg_log10_y: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (view, order, x_col, y_col) = {
+            let grid = table_state.read(cx).delegate();
+            (
+                grid.view.clone(),
+                grid.order.clone(),
+                grid.scatter_x,
+                grid.scatter_y,
+            )
+        };
+        let (Some(x_col), Some(y_col)) = (x_col, y_col) else {
+            self.status = "Need at least 2 numeric columns to scatter plot".into();
+            cx.notify();
+            return;
+        };
+        let Some((title, svg)) =
+            crate::table_stats::scatter_plot_svg(&view, &order, x_col, y_col, neg_log10_y)
+        else {
+            self.status = "Not enough numeric pairs to scatter plot".into();
             cx.notify();
             return;
         };
@@ -6726,12 +6834,81 @@ impl Studio {
         let hover_bg = theme.list_hover;
         let mono = theme.mono_font_family.clone();
 
+        let scatter_pair = {
+            let grid = table_state.read(cx).delegate();
+            grid.scatter_x.zip(grid.scatter_y).and_then(|(x, y)| {
+                let xn = grid.view.columns.get(x)?.clone();
+                let yn = grid.view.columns.get(y)?.clone();
+                Some((xn, yn))
+            })
+        };
+
         v_flex()
             .size_full()
             .child(panel_heading(
                 format!("Column Stats ({} cols)", stats.len()),
                 cx,
             ))
+            .when_some(scatter_pair, |col, (x_name, y_name)| {
+                let s_x = table_state.clone();
+                let s_y = table_state.clone();
+                let s_scat = table_state.clone();
+                let s_volc = table_state.clone();
+                col.child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_1()
+                        .flex_wrap()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(border)
+                        .child(
+                            Button::new(("sc-x", scope_id))
+                                .small()
+                                .ghost()
+                                .label(format!("X: {x_name}"))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    s_x.update(cx, |st, cx| {
+                                        st.delegate_mut().cycle_scatter_x();
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new(("sc-y", scope_id))
+                                .small()
+                                .ghost()
+                                .label(format!("Y: {y_name}"))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    s_y.update(cx, |st, cx| {
+                                        st.delegate_mut().cycle_scatter_y();
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new(("sc-plot", scope_id))
+                                .small()
+                                .ghost()
+                                .label("Scatter")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.quick_scatter_plot(s_scat.clone(), false, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("sc-volc", scope_id))
+                                .small()
+                                .ghost()
+                                .label("Volcano")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.quick_scatter_plot(s_volc.clone(), true, cx)
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id(("col-stats-list", scope_id))
@@ -7089,6 +7266,7 @@ impl Render for Studio {
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(Self::new_file))
             .on_action(cx.listener(Self::new_notebook))
+            .on_action(cx.listener(Self::new_bio_project))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::format_document))
             .on_action(cx.listener(Self::find_in_files))
@@ -7541,10 +7719,14 @@ pub struct Grid {
     show_stats: bool,
     /// Cached summary statistics over `order` when `show_stats` is true.
     stats: Vec<crate::table_stats::ColumnSummary>,
+    /// Selected numeric columns for instant 2D Scatter / Volcano quick-plots.
+    scatter_x: Option<usize>,
+    scatter_y: Option<usize>,
 }
 
 impl Grid {
     fn new(view: Arc<TableView>) -> Self {
+        let (scatter_x, scatter_y) = default_scatter_columns(&view);
         let columns = view
             .columns
             .iter()
@@ -7585,7 +7767,44 @@ impl Grid {
             order,
             show_stats: false,
             stats: Vec::new(),
+            scatter_x,
+            scatter_y,
         }
+    }
+
+    fn numeric_columns(&self) -> Vec<usize> {
+        self.view
+            .types
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| matches!(*t, "int" | "dbl").then_some(i))
+            .collect()
+    }
+
+    fn cycle_scatter_x(&mut self) {
+        let nums = self.numeric_columns();
+        if nums.is_empty() {
+            return;
+        }
+        let pos = self
+            .scatter_x
+            .and_then(|cur| nums.iter().position(|&i| i == cur))
+            .map(|p| (p + 1) % nums.len())
+            .unwrap_or(0);
+        self.scatter_x = Some(nums[pos]);
+    }
+
+    fn cycle_scatter_y(&mut self) {
+        let nums = self.numeric_columns();
+        if nums.is_empty() {
+            return;
+        }
+        let pos = self
+            .scatter_y
+            .and_then(|cur| nums.iter().position(|&i| i == cur))
+            .map(|p| (p + 1) % nums.len())
+            .unwrap_or(0);
+        self.scatter_y = Some(nums[pos]);
     }
 
     fn set_filter(&mut self, filter: &str) {
@@ -7610,6 +7829,30 @@ impl Grid {
     /// Rows on screen after filtering.
     fn shown(&self) -> usize {
         self.order.len()
+    }
+}
+
+fn default_scatter_columns(view: &TableView) -> (Option<usize>, Option<usize>) {
+    let nums: Vec<usize> = view
+        .types
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| matches!(*t, "int" | "dbl").then_some(i))
+        .collect();
+    if nums.len() < 2 {
+        return (None, None);
+    }
+    let find_matching = |patterns: &[&str]| -> Option<usize> {
+        nums.iter().copied().find(|&i| {
+            let lower = view.columns[i].to_ascii_lowercase();
+            patterns.iter().any(|pat| lower.contains(pat))
+        })
+    };
+    let fc = find_matching(&["log2fc", "log2fold", "logfc", "lfc", "fold"]);
+    let pval = find_matching(&["padj", "fdr", "qval", "pval", "p_val"]);
+    match (fc, pval) {
+        (Some(x), Some(y)) if x != y => (Some(x), Some(y)),
+        _ => (Some(nums[0]), Some(nums[1])),
     }
 }
 

@@ -22,5 +22,6 @@ pub mod session;
 pub mod settings;
 pub mod table;
 pub mod table_stats;
+pub mod templates;
 pub mod terminal;
 pub mod viewer;

@@ -55,7 +55,8 @@ when no CLI paths are given.
 - `src/app.rs`: the window.
 - `src/highlight.rs`: syntax colouring.
 - `src/select.rs`: what Ctrl+Enter runs.
-- `src/viewer.rs`, `src/table.rs`, `src/table_stats.rs`: reading tabular, sequence, alignment, and signal files (CSV/TSV, BED, GFF/GTF, VCF, FASTA, FASTQ, SAM, BAM, bigWig, plus `.gz`/`.bgz`), structured/genomic table filtering, live column statistics with sparkline histograms, and one-click Quick-Plot SVG histograms/bar charts.
+- `src/viewer.rs`, `src/table.rs`, `src/table_stats.rs`: reading tabular, sequence, alignment, and signal files (CSV/TSV, BED, GFF/GTF, VCF, FASTA, FASTQ, SAM, BAM, bigWig, plus `.gz`/`.bgz`), structured/genomic table filtering, live column statistics with sparkline histograms, and one-click Quick-Plot SVG histograms, top-value bar charts, 2D scatter plots (with Pearson r), and `-log10(Y)` Volcano plots.
+- `src/templates.rs`: starter BioLang project scaffolder (`File > New Bio Project…`) for RNA-seq DE, Variant Filtering, Sequence QC, and Minimal Pipeline projects.
 - `src/bin/biolang_view.rs`: standalone lightweight `biolang-view` file inspector binary.
 - `src/palette.rs`: Command Palette (`Ctrl+Shift+P`), Quick File Open, and `@` Document Symbol / Notebook Heading jump (`Edit > Go to Symbol…`).
 - `src/editor_lsp.rs`, `src/complete.rs`: native editor intelligence — hover docs (builtins, live session variables/columns, local definitions), same-file & cross-file Go-to-Definition (`F12` / `Ctrl+Click`), `.` completions for live tables & pipe lambdas, and AST semantic warnings (pipe-aware builtin arity checks, duplicate definitions, unused function locals).

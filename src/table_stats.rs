@@ -542,6 +542,226 @@ fn render_bar_svg(
     out
 }
 
+/// Generate a 2D scatter plot SVG for numeric columns `x_col` vs `y_col` over
+/// the visible `row_indices`. When `neg_log10_y` is true, transforms positive Y
+/// values as `-log10(y)` (ideal for instant Volcano plots of `log2FC` vs `padj`).
+///
+/// Returns `(title, svg_markup)`, or `None` when fewer than 2 valid `(x, y)` pairs exist.
+pub fn scatter_plot_svg(
+    view: &TableView,
+    row_indices: &[usize],
+    x_col: usize,
+    y_col: usize,
+    neg_log10_y: bool,
+) -> Option<(String, String)> {
+    use std::fmt::Write as _;
+
+    let x_name = view.columns.get(x_col)?;
+    let y_name = view.columns.get(y_col)?;
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    for &row_ix in row_indices {
+        let Some(row) = view.rows.get(row_ix) else {
+            continue;
+        };
+        let xs = row.get(x_col).map(String::as_str).unwrap_or("");
+        let ys = row.get(y_col).map(String::as_str).unwrap_or("");
+        if is_missing(xs) || is_missing(ys) {
+            continue;
+        }
+        let (Ok(xv), Ok(yv)) = (xs.parse::<f64>(), ys.parse::<f64>()) else {
+            continue;
+        };
+        if !xv.is_finite() || !yv.is_finite() {
+            continue;
+        }
+        let y_plot = if neg_log10_y {
+            if yv <= 0.0 {
+                300.0
+            } else {
+                -yv.log10()
+            }
+        } else {
+            yv
+        };
+        if y_plot.is_finite() {
+            points.push((xv, y_plot));
+        }
+    }
+    if points.len() < 2 {
+        return None;
+    }
+
+    let n = points.len();
+    let (mut xmin, mut xmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut sx, mut sy) = (0.0, 0.0);
+    for &(x, y) in &points {
+        xmin = xmin.min(x);
+        xmax = xmax.max(x);
+        ymin = ymin.min(y);
+        ymax = ymax.max(y);
+        sx += x;
+        sy += y;
+    }
+    let mx = sx / n as f64;
+    let my = sy / n as f64;
+    let (mut num, mut dx2, mut dy2) = (0.0, 0.0, 0.0);
+    for &(x, y) in &points {
+        let dx = x - mx;
+        let dy = y - my;
+        num += dx * dy;
+        dx2 += dx * dx;
+        dy2 += dy * dy;
+    }
+    let pearson_r = if dx2 > 0.0 && dy2 > 0.0 {
+        Some(num / (dx2 * dy2).sqrt())
+    } else {
+        None
+    };
+
+    let x_pad = ((xmax - xmin) * 0.05).max(1e-9);
+    let y_pad = ((ymax - ymin) * 0.05).max(1e-9);
+    let x0 = xmin - x_pad;
+    let x1 = xmax + x_pad;
+    let y0 = if neg_log10_y { 0.0_f64.min(ymin) } else { ymin - y_pad };
+    let y1 = ymax + y_pad;
+    let x_span = (x1 - x0).max(1e-9);
+    let y_span = (y1 - y0).max(1e-9);
+
+    let w = 660.0_f64;
+    let h = 420.0_f64;
+    let ml = 68.0_f64;
+    let mr = 24.0_f64;
+    let mt = 56.0_f64;
+    let mb = 56.0_f64;
+    let pw = w - ml - mr;
+    let ph = h - mt - mb;
+
+    let y_label = if neg_log10_y {
+        format!("-log10({y_name})")
+    } else {
+        y_name.clone()
+    };
+    let title = if neg_log10_y {
+        format!("Volcano: {x_name} vs {y_label}")
+    } else {
+        format!("{x_name} vs {y_label}")
+    };
+
+    let mut out = String::with_capacity(8192);
+    let _ = writeln!(
+        out,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">"##
+    );
+    let _ = writeln!(out, r##"<rect width="{w}" height="{h}" fill="#ffffff"/>"##);
+    let _ = writeln!(
+        out,
+        r##"<text x="{ml}" y="28" font-family="sans-serif" font-size="16" font-weight="600" fill="#18181b">{}</text>"##,
+        xml_escape(&title)
+    );
+    let corr_text = match pearson_r {
+        Some(r) => format!(" · Pearson r = {r:.3}"),
+        None => String::new(),
+    };
+    let _ = writeln!(
+        out,
+        r##"<text x="{ml}" y="46" font-family="sans-serif" font-size="11" fill="#71717a">n = {n}{corr_text}</text>"##
+    );
+
+    // Grid & ticks
+    for step in 0..=4 {
+        let frac = step as f64 / 4.0;
+        let y = mt + ph * (1.0 - frac);
+        let yv = y0 + y_span * frac;
+        let _ = writeln!(
+            out,
+            r##"<line x1="{ml}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="#e4e4e7" stroke-width="1"/>"##,
+            ml + pw
+        );
+        let _ = writeln!(
+            out,
+            r##"<text x="{:.1}" y="{:.1}" text-anchor="end" font-family="sans-serif" font-size="10" fill="#71717a">{}</text>"##,
+            ml - 8.0,
+            y + 3.5,
+            xml_escape(&format_stat(yv))
+        );
+
+        let x = ml + pw * frac;
+        let xv = x0 + x_span * frac;
+        let _ = writeln!(
+            out,
+            r##"<line x1="{x:.1}" y1="{mt}" x2="{x:.1}" y2="{:.1}" stroke="#f4f4f5" stroke-width="1"/>"##,
+            mt + ph
+        );
+        let _ = writeln!(
+            out,
+            r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#52525b">{}</text>"##,
+            mt + ph + 16.0,
+            xml_escape(&format_stat(xv))
+        );
+    }
+
+    // Volcano significance guide line at p = 0.05 (-log10(0.05) ≈ 1.301)
+    let sig_y = -0.05_f64.log10();
+    if neg_log10_y && sig_y >= y0 && sig_y <= y1 {
+        let gy = mt + ph * (1.0 - (sig_y - y0) / y_span);
+        let _ = writeln!(
+            out,
+            r##"<line x1="{ml}" y1="{gy:.1}" x2="{:.1}" y2="{gy:.1}" stroke="#dc2626" stroke-width="1" stroke-dasharray="4 3"/>"##,
+            ml + pw
+        );
+    }
+
+    // Downsample gracefully when plotting > 3,000 points so SVG stays crisp and fast.
+    let stride = (n / 3_000).max(1);
+    for (idx, &(xv, yv)) in points.iter().enumerate() {
+        if idx % stride != 0 {
+            continue;
+        }
+        let px = ml + ((xv - x0) / x_span) * pw;
+        let py = mt + ph * (1.0 - (yv - y0) / y_span);
+        let fill = if neg_log10_y && yv >= sig_y && xv.abs() >= 1.0 {
+            "#dc2626"
+        } else if neg_log10_y && yv >= sig_y {
+            "#d97706"
+        } else {
+            "#2563eb"
+        };
+        let _ = writeln!(
+            out,
+            r##"<circle cx="{px:.1}" cy="{py:.1}" r="3.2" fill="{fill}" fill-opacity="0.72"/>"##
+        );
+    }
+
+    // Axes & labels
+    let axis_y = mt + ph;
+    let _ = writeln!(
+        out,
+        r##"<line x1="{ml}" y1="{axis_y:.1}" x2="{:.1}" y2="{axis_y:.1}" stroke="#52525b" stroke-width="1"/>"##,
+        ml + pw
+    );
+    let _ = writeln!(
+        out,
+        r##"<line x1="{ml}" y1="{mt}" x2="{ml}" y2="{axis_y:.1}" stroke="#52525b" stroke-width="1"/>"##
+    );
+    let _ = writeln!(
+        out,
+        r##"<text x="{:.1}" y="{:.1}" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3f3f46">{}</text>"##,
+        ml + pw / 2.0,
+        h - 14.0,
+        xml_escape(x_name)
+    );
+    let _ = writeln!(
+        out,
+        r##"<text x="16" y="{:.1}" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3f3f46" transform="rotate(-90 16 {:.1})">{}</text>"##,
+        mt + ph / 2.0,
+        mt + ph / 2.0,
+        xml_escape(&y_label)
+    );
+    let _ = writeln!(out, "</svg>");
+    Some((title, out))
+}
+
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -656,5 +876,21 @@ mod tests {
 
         // Empty row subset returns None.
         assert!(quick_plot_svg(&view, &[], 2).is_none());
+    }
+
+    #[test]
+    fn scatter_and_volcano_quick_plots_render_valid_svg() {
+        let view = sample_table();
+        let all: Vec<usize> = (0..view.rows.len()).collect();
+
+        let (title, svg) = scatter_plot_svg(&view, &all, 2, 3, false).expect("scatter svg");
+        assert!(title.contains("length vs padj"));
+        assert!(svg.contains("Pearson r ="));
+        assert!(crate::plot_export::png(&svg, 1.0).is_ok());
+
+        let (vtitle, vsvg) = scatter_plot_svg(&view, &all, 2, 3, true).expect("volcano svg");
+        assert!(vtitle.contains("Volcano"));
+        assert!(vsvg.contains("-log10(padj)"));
+        assert!(crate::plot_export::png(&vsvg, 1.0).is_ok());
     }
 }
