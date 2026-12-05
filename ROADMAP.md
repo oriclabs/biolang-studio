@@ -36,6 +36,11 @@ modes.
   `# @hide-output`), `Run Cell` / `Run All` (`F5`) / `Ctrl+Enter` cell stepping,
   inline stdout/warnings/tables/plots, cell add/move/delete, save back to `.bln`,
   and one-click `Export .bl`.
+- Native multi-track Genome Browser (`View > Genome Browser` or `Genome Track`
+  from any BED, GFF, VCF, SAM, BAM, or bigWig tab): pan/zoom across genomic
+  regions, uses `bl-bio` indexed readers (`.bai`/`.csi`, `.tbi`, bigWig R-tree)
+  with unindexed fallback, packed interval & read pileup lanes, alignment
+  coverage depth histograms, variant tracks, and signal tracks.
 - Workspace memory: reopens the last folder, open file tabs, active tab, and
   Pipe X-Ray preference when launched without CLI file arguments.
 - Cross-platform GitHub Actions CI (`windows`, `macos`, `ubuntu`) testing
@@ -77,9 +82,7 @@ modes.
 - Embedded terminal, Git, remote runs: still in the Tauri workbench today.
 - 3D structure viewing. The Tauri workbench uses NGL, a web library, and there
   is no native equivalent ready to use, so structures stay there for now.
-- A genome browser with tracks, and a pileup view for alignments.
-- Inline row counts and timings per `|>` stage; linked selection between the
-  grid and plots. These need runtime work, not only UI.
+- Linked selection between the grid and plots.
 - Interrupting inside long builtins and `par_map` workers.
 
 ## Last: workspace modes

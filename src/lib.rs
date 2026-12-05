@@ -4,6 +4,7 @@
 pub mod app;
 pub mod complete;
 pub mod files;
+pub mod genome;
 pub mod highlight;
 pub mod history;
 pub mod library;
