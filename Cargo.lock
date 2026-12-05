@@ -672,6 +672,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "biolang-lab"
+version = "0.1.0"
+dependencies = [
+ "bl-core",
+ "bl-runtime",
+ "gpui-kit",
+ "roxmltree 0.21.2",
+]
+
+[[package]]
 name = "biolang-studio"
 version = "0.1.0"
 dependencies = [

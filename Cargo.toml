@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = [".", "crates/biolang-epi"]
+members = [".", "crates/biolang-epi", "crates/biolang-lab"]
 
 [package]
 name = "biolang-studio"

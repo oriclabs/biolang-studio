@@ -1,0 +1,22 @@
+[package]
+name = "biolang-lab"
+version = "0.1.0"
+description = "Focused Prism-style wet-lab & pharmacology desktop workbench powered by BioLang"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/oriclabs/biolang-studio"
+homepage = "https://biolang.dev"
+publish = false
+
+[[bin]]
+name = "biolang-lab"
+path = "src/main.rs"
+
+[dependencies]
+# Lean BioLang stats engine: t-test, Wilcoxon, ANOVA, Kruskal-Wallis, Tukey HSD,
+# Kaplan-Meier, Log-Rank, Fisher's exact, OR/RR, linear regression — omitting
+# genomics (bl-bio/noodles), web APIs (bl-apis), Parquet, SQLite, PDF, and GPU.
+bl-core = { git = "https://github.com/oriclabs/biolang", tag = "v1.7.2" }
+bl-runtime = { git = "https://github.com/oriclabs/biolang", tag = "v1.7.2", default-features = false }
+gpui-kit = "0.12"
+roxmltree = "0.21"
