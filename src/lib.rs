@@ -7,6 +7,7 @@ pub mod files;
 pub mod highlight;
 pub mod history;
 pub mod library;
+pub mod notebook;
 pub mod pipe_xray;
 pub mod plot_export;
 pub mod select;

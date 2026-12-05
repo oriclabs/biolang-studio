@@ -31,6 +31,11 @@ modes.
 - Pipe X-Ray tab in the inspector: per-stage `|>` row flow (`in → out` and
   retention %), proportional timing bars, automatic highlighting of the first
   stage that emptied rows or failed, and click-to-jump to the stage line.
+- Native `.bln` / `.bl.md` Notebook mode: Markdown prose cells (live preview +
+  edit) interleaved with BioLang code cells (`# @skip`, `# @hide`, `# @echo`,
+  `# @hide-output`), `Run Cell` / `Run All` (`F5`) / `Ctrl+Enter` cell stepping,
+  inline stdout/warnings/tables/plots, cell add/move/delete, save back to `.bln`,
+  and one-click `Export .bl`.
 - Workspace memory: reopens the last folder, open file tabs, active tab, and
   Pipe X-Ray preference when launched without CLI file arguments.
 - Cross-platform GitHub Actions CI (`windows`, `macos`, `ubuntu`) testing
@@ -69,8 +74,7 @@ modes.
 
 ## Later
 
-- Notebooks (`.bln`), terminal, Git, remote runs: all in the Tauri workbench
-  today.
+- Embedded terminal, Git, remote runs: still in the Tauri workbench today.
 - 3D structure viewing. The Tauri workbench uses NGL, a web library, and there
   is no native equivalent ready to use, so structures stay there for now.
 - A genome browser with tracks, and a pileup view for alignments.

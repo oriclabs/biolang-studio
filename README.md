@@ -53,6 +53,7 @@ when no CLI paths are given.
 - `src/select.rs`: what Ctrl+Enter runs.
 - `src/viewer.rs`, `src/table.rs`, `src/table_stats.rs`: reading tabular, sequence, alignment, and signal files (CSV/TSV, BED, GFF/GTF, VCF, FASTA, FASTQ, SAM, BAM, bigWig, plus `.gz`/`.bgz`), structured/genomic table filtering, and live column statistics with sparkline histograms.
 - `src/bin/biolang_view.rs`: standalone lightweight `biolang-view` file inspector binary.
+- `src/notebook.rs`: BioLang literate notebook (`.bln` / `.bl.md`) parser, serializer, and `.bl` script exporter.
 - `src/pipe_xray.rs`: per-stage `|>` row counts, retention, timings, and click-to-jump tracing.
 - `src/plot_export.rs`: PNG export (1× / 2× / 4× presets) and clipboard copy for plots.
 - `src/complete.rs`: what autocomplete offers.
@@ -62,6 +63,6 @@ when no CLI paths are given.
 
 ## Not here yet
 
-See `ROADMAP.md`. In short: notebooks (`.bln`), embedded terminal, Git panel,
-and multi-track genome viewer. Stopping a run works between statements and
-calls, so one long-running builtin finishes first.
+See `ROADMAP.md`. In short: embedded terminal, Git panel, and multi-track
+genome viewer. Stopping a run works between statements and calls, so one
+long-running builtin finishes first.

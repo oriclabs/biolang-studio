@@ -1,7 +1,7 @@
 //! The studio window: sidebar, document tabs, console and REPL, inspector,
 //! results.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{
-    h_flex, h_resizable, resizable_panel, v_flex, v_resizable, ActiveTheme as _,
+    h_flex, h_resizable, resizable_panel, v_flex, v_resizable, ActiveTheme as _, Disableable as _,
     Sizable as _, Theme, ThemeMode,
 };
 use gpui_kit::{
@@ -43,6 +43,7 @@ gpui_kit::actions!(
         OpenFile,
         OpenFolder,
         NewFile,
+        NewNotebook,
         CloseTab,
         FormatDocument,
         ClearConsole,
@@ -70,6 +71,7 @@ pub fn menus() -> Vec<Menu> {
             "File",
             vec![
                 MenuItem::action("New File", NewFile),
+                MenuItem::action("New Notebook", NewNotebook),
                 MenuItem::action("Open File…", OpenFile),
                 MenuItem::action("Open Folder…", OpenFolder),
                 MenuItem::separator(),
@@ -177,6 +179,12 @@ pub struct Studio {
     selected_result: usize,
     /// Export resolution preset for `Copy PNG` and `Save PNG…`.
     png_preset: crate::plot_export::ScalePreset,
+    /// `(doc_id, cell_id)` when the current session run belongs to a notebook cell.
+    active_cell: Option<(usize, usize)>,
+    /// Remaining notebook cells queued by `Run All`.
+    cell_queue: VecDeque<(usize, usize)>,
+    /// Monotonic execution counter shown as `[1]`, `[2]` on notebook cells.
+    next_exec_count: usize,
 
     /// True while restoring a saved workspace on startup (suppresses
     /// redundant intermediate writes to `workspace.json`).
@@ -264,6 +272,7 @@ enum DocKind {
         dirty: bool,
         _changes: Subscription,
     },
+    Notebook(NotebookState),
     Table {
         /// File format when opened from disk; `None` for a session result
         /// table popped into its own centre tab.
@@ -277,6 +286,53 @@ enum DocKind {
     Image(Arc<Image>),
 }
 
+struct NotebookState {
+    front_matter: Option<String>,
+    cells: Vec<NbCell>,
+    selected: usize,
+    next_cell_id: usize,
+    dirty: bool,
+}
+
+struct NbCell {
+    id: usize,
+    kind: crate::notebook::CellKind,
+    editor: Entity<EditorState>,
+    /// For Markdown cells: true while editing raw Markdown, false when previewing.
+    editing: bool,
+    output: Vec<ConsoleLine>,
+    partial: String,
+    results: Vec<Shown>,
+    pending: Vec<ResultView>,
+    exec_count: Option<usize>,
+    elapsed: Option<String>,
+    failed: bool,
+    _changes: Subscription,
+}
+
+impl NbCell {
+    fn push_output(&mut self, text: &str) {
+        self.partial.push_str(text);
+        while let Some(newline) = self.partial.find('\n') {
+            let line: String = self.partial.drain(..=newline).collect();
+            self.output.push(ConsoleLine {
+                text: line.trim_end_matches(['\n', '\r']).to_string().into(),
+                kind: LineKind::Output,
+            });
+        }
+    }
+
+    fn flush_partial(&mut self) {
+        if !self.partial.is_empty() {
+            let line = std::mem::take(&mut self.partial);
+            self.output.push(ConsoleLine {
+                text: line.into(),
+                kind: LineKind::Output,
+            });
+        }
+    }
+}
+
 impl Doc {
     fn title(&self) -> String {
         match &self.path {
@@ -286,13 +342,21 @@ impl Doc {
     }
 
     fn is_dirty(&self) -> bool {
-        matches!(self.kind, DocKind::Script { dirty: true, .. })
+        match &self.kind {
+            DocKind::Script { dirty, .. } => *dirty,
+            DocKind::Notebook(nb) => nb.dirty,
+            DocKind::Table { .. } | DocKind::Image(_) => false,
+        }
+    }
+
+    fn is_saveable(&self) -> bool {
+        matches!(self.kind, DocKind::Script { .. } | DocKind::Notebook(_))
     }
 
     fn editor(&self) -> Option<&Entity<EditorState>> {
         match &self.kind {
             DocKind::Script { editor, .. } => Some(editor),
-            DocKind::Table { .. } | DocKind::Image(_) => None,
+            DocKind::Notebook(_) | DocKind::Table { .. } | DocKind::Image(_) => None,
         }
     }
 }
@@ -401,6 +465,9 @@ impl Studio {
             pending: Vec::new(),
             selected_result: 0,
             png_preset: crate::plot_export::ScalePreset::Retina2x,
+            active_cell: None,
+            cell_queue: VecDeque::new(),
+            next_exec_count: 1,
             restoring_workspace: true,
             running: false,
             focus_editor: true,
@@ -473,7 +540,17 @@ impl Studio {
     fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Started => {}
-            Event::Output(text) => self.push_output(&text),
+            Event::Output(text) => {
+                self.push_output(&text);
+                if let Some((doc_id, cell_id)) = self.active_cell {
+                    let hide_output = self.nb_cell_hides_output(doc_id, cell_id, cx);
+                    if !hide_output {
+                        if let Some(cell) = self.nb_cell_mut(doc_id, cell_id) {
+                            cell.push_output(&text);
+                        }
+                    }
+                }
+            }
             Event::Warning(message) => {
                 self.flush_partial();
                 for (index, line) in message.lines().enumerate() {
@@ -483,9 +560,25 @@ impl Studio {
                         format!("         {line}")
                     };
                     self.push_line(&text, LineKind::Warning);
+                    if let Some((doc_id, cell_id)) = self.active_cell {
+                        if let Some(cell) = self.nb_cell_mut(doc_id, cell_id) {
+                            cell.flush_partial();
+                            cell.output.push(ConsoleLine {
+                                text: text.into(),
+                                kind: LineKind::Warning,
+                            });
+                        }
+                    }
                 }
             }
             Event::Result(view) => {
+                if let Some((doc_id, cell_id)) = self.active_cell {
+                    if !self.nb_cell_hides_output(doc_id, cell_id, cx) {
+                        if let Some(cell) = self.nb_cell_mut(doc_id, cell_id) {
+                            cell.pending.push(view.clone());
+                        }
+                    }
+                }
                 // Building a grid needs a window; results are queued as data
                 // and given their UI state on the next frame that has one.
                 self.pending.push(view);
@@ -522,6 +615,27 @@ impl Studio {
                 } else {
                     format!("{seconds:.2} s")
                 };
+                if let Some((doc_id, cell_id)) = self.active_cell.take() {
+                    let err_clone = error.clone();
+                    if let Some(cell) = self.nb_cell_mut(doc_id, cell_id) {
+                        cell.flush_partial();
+                        cell.elapsed = Some(took.clone());
+                        cell.failed = err_clone.is_some();
+                        if let Some(message) = err_clone {
+                            for line in message.lines() {
+                                cell.output.push(ConsoleLine {
+                                    text: line.to_string().into(),
+                                    kind: LineKind::Error,
+                                });
+                            }
+                        }
+                    }
+                    if error.is_some() || stopped {
+                        self.cell_queue.clear();
+                    } else if let Some((next_doc, next_cell)) = self.cell_queue.pop_front() {
+                        self.launch_notebook_cell(next_doc, next_cell, cx);
+                    }
+                }
                 match error {
                     Some(message) => {
                         for line in message.lines() {
@@ -544,10 +658,17 @@ impl Studio {
         self.run_active(cx);
     }
 
-    /// Run the whole script in the tab that is showing.
+    /// Run the whole script (or all cells of a notebook) in the active tab.
     fn run_active(&mut self, cx: &mut Context<Self>) {
         if self.running {
             return;
+        }
+        if let Some(doc) = self.active_doc() {
+            if matches!(doc.kind, DocKind::Notebook(_)) {
+                let id = doc.id;
+                self.run_all_notebook_cells(id, cx);
+                return;
+            }
         }
         let Some(editor) = self.active_editor() else {
             self.status = "Nothing to run: this tab is not a script".into();
@@ -565,10 +686,41 @@ impl Studio {
     }
 
     /// Run the selection, or with nothing selected the statement under the
-    /// cursor, then move the cursor to the next statement.
+    /// cursor, then move the cursor to the next statement. In a notebook tab,
+    /// runs the selected code cell and advances selection to the next code cell.
     fn run_selection(&mut self, _: &RunSelection, window: &mut Window, cx: &mut Context<Self>) {
         if self.running {
             return;
+        }
+        if let Some(doc) = self.active_doc() {
+            if let DocKind::Notebook(nb) = &doc.kind {
+                let doc_id = doc.id;
+                let selected = nb.selected;
+                let cell_id = nb
+                    .cells
+                    .get(selected)
+                    .filter(|c| c.kind == crate::notebook::CellKind::Code)
+                    .map(|c| c.id);
+                if let Some(cell_id) = cell_id {
+                    self.run_notebook_cell(doc_id, cell_id, cx);
+                    if let Some(DocKind::Notebook(nb)) =
+                        self.doc_index(doc_id).map(|i| &mut self.docs[i].kind)
+                    {
+                        if let Some(next_idx) = nb
+                            .cells
+                            .iter()
+                            .enumerate()
+                            .skip(selected + 1)
+                            .find(|(_, c)| c.kind == crate::notebook::CellKind::Code)
+                            .map(|(i, _)| i)
+                        {
+                            nb.selected = next_idx;
+                        }
+                    }
+                    cx.notify();
+                }
+                return;
+            }
         }
         let Some(editor) = self.active_editor() else {
             return;
@@ -665,6 +817,7 @@ impl Studio {
     }
 
     fn stop_run(&mut self, _: &StopRun, _: &mut Window, cx: &mut Context<Self>) {
+        self.cell_queue.clear();
         if self.running {
             self.session.stop();
             self.status = "Stopping…".into();
@@ -925,12 +1078,373 @@ impl Studio {
         let Some(index) = self.doc_index(id) else {
             return;
         };
-        if let DocKind::Script { dirty, .. } = &mut self.docs[index].kind {
-            if !*dirty {
-                *dirty = true;
+        match &mut self.docs[index].kind {
+            DocKind::Script { dirty, .. } => {
+                if !*dirty {
+                    *dirty = true;
+                    cx.notify();
+                }
+            }
+            DocKind::Notebook(nb) => {
+                if !nb.dirty {
+                    nb.dirty = true;
+                    cx.notify();
+                }
+            }
+            DocKind::Table { .. } | DocKind::Image(_) => {}
+        }
+    }
+
+    // ---- notebooks -------------------------------------------------------
+
+    fn build_nb_cell(
+        &self,
+        doc_id: usize,
+        cell_id: usize,
+        source: crate::notebook::CellSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> NbCell {
+        let is_code = source.kind == crate::notebook::CellKind::Code;
+        let language = if is_code {
+            crate::highlight::LANGUAGE
+        } else {
+            "text"
+        };
+        let start_editing = !is_code && source.source.trim().is_empty();
+        let editor = cx.new(|cx| {
+            let mut editor = EditorState::new(window, cx)
+                .language(language)
+                .default_value(source.source.clone());
+            editor.set_highlighter_factory(
+                std::rc::Rc::new(|language: &str| {
+                    (language == crate::highlight::LANGUAGE).then(|| {
+                        Box::new(crate::highlight::Highlighter::new())
+                            as Box<dyn gpui_kit::component::input::InputHighlighter>
+                    })
+                }),
+                cx,
+            );
+            if is_code {
+                editor.lsp_mut().completion_provider = Some(std::rc::Rc::new(Completions {
+                    variables: self.known_variables.clone(),
+                }));
+            }
+            editor
+        });
+        if is_code {
+            Self::refresh_diagnostics(&editor, cx);
+        }
+        let changes = cx.subscribe_in(
+            &editor,
+            window,
+            move |this, editor, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.mark_dirty(doc_id, cx);
+                    if is_code {
+                        Self::refresh_diagnostics(editor, cx);
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        NbCell {
+            id: cell_id,
+            kind: source.kind,
+            editor,
+            editing: start_editing,
+            output: Vec::new(),
+            partial: String::new(),
+            results: Vec::new(),
+            pending: Vec::new(),
+            exec_count: None,
+            elapsed: None,
+            failed: false,
+            _changes: changes,
+        }
+    }
+
+    fn add_notebook(
+        &mut self,
+        path: Option<PathBuf>,
+        name: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parsed = crate::notebook::parse(text);
+        let doc_id = self.next_doc;
+        let mut cells = Vec::with_capacity(parsed.cells.len());
+        let mut next_cell_id = 0usize;
+        for cell_src in parsed.cells {
+            let cell = self.build_nb_cell(doc_id, next_cell_id, cell_src, window, cx);
+            cells.push(cell);
+            next_cell_id += 1;
+        }
+        let selected = cells
+            .iter()
+            .position(|c| c.kind == crate::notebook::CellKind::Code)
+            .unwrap_or(0);
+        self.push_doc(
+            path,
+            name,
+            DocKind::Notebook(NotebookState {
+                front_matter: parsed.front_matter,
+                cells,
+                selected,
+                next_cell_id,
+                dirty: false,
+            }),
+        );
+        cx.notify();
+    }
+
+    fn nb_cell_mut(&mut self, doc_id: usize, cell_id: usize) -> Option<&mut NbCell> {
+        let idx = self.doc_index(doc_id)?;
+        let DocKind::Notebook(nb) = &mut self.docs[idx].kind else {
+            return None;
+        };
+        nb.cells.iter_mut().find(|c| c.id == cell_id)
+    }
+
+    fn nb_cell_hides_output(&self, doc_id: usize, cell_id: usize, cx: &App) -> bool {
+        let Some(idx) = self.doc_index(doc_id) else {
+            return false;
+        };
+        let DocKind::Notebook(nb) = &self.docs[idx].kind else {
+            return false;
+        };
+        let Some(cell) = nb.cells.iter().find(|c| c.id == cell_id) else {
+            return false;
+        };
+        let src = crate::notebook::CellSource::code(cell.editor.read(cx).value().to_string());
+        src.directives().hide_output
+    }
+
+    fn nb_collect_doc(&self, doc_id: usize, cx: &App) -> Option<crate::notebook::NotebookDoc> {
+        let idx = self.doc_index(doc_id)?;
+        let DocKind::Notebook(nb) = &self.docs[idx].kind else {
+            return None;
+        };
+        let cells = nb
+            .cells
+            .iter()
+            .map(|c| crate::notebook::CellSource {
+                kind: c.kind,
+                source: c.editor.read(cx).value().to_string(),
+            })
+            .collect();
+        Some(crate::notebook::NotebookDoc {
+            front_matter: nb.front_matter.clone(),
+            cells,
+        })
+    }
+
+    fn run_notebook_cell(&mut self, doc_id: usize, cell_id: usize, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        self.cell_queue.clear();
+        self.launch_notebook_cell(doc_id, cell_id, cx);
+    }
+
+    fn run_all_notebook_cells(&mut self, doc_id: usize, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let Some(idx) = self.doc_index(doc_id) else {
+            return;
+        };
+        let DocKind::Notebook(nb) = &self.docs[idx].kind else {
+            return;
+        };
+        let ids: Vec<usize> = nb
+            .cells
+            .iter()
+            .filter(|c| c.kind == crate::notebook::CellKind::Code)
+            .filter(|c| {
+                let src = crate::notebook::CellSource::code(c.editor.read(cx).value().to_string());
+                !src.directives().skip && !src.source.trim().is_empty()
+            })
+            .map(|c| c.id)
+            .collect();
+        if ids.is_empty() {
+            self.status = "No runnable code cells in this notebook".into();
+            cx.notify();
+            return;
+        }
+        self.cell_queue.clear();
+        for cell_id in &ids[1..] {
+            self.cell_queue.push_back((doc_id, *cell_id));
+        }
+        self.launch_notebook_cell(doc_id, ids[0], cx);
+    }
+
+    fn launch_notebook_cell(&mut self, doc_id: usize, cell_id: usize, cx: &mut Context<Self>) {
+        let Some(idx) = self.doc_index(doc_id) else {
+            return;
+        };
+        let file = self.docs[idx].path.clone();
+        let source = {
+            let DocKind::Notebook(nb) = &self.docs[idx].kind else {
+                return;
+            };
+            let Some(cell) = nb.cells.iter().find(|c| c.id == cell_id) else {
+                return;
+            };
+            cell.editor.read(cx).value().to_string()
+        };
+        let parsed = crate::notebook::CellSource::code(source.clone());
+        let directives = parsed.directives();
+        if directives.skip {
+            if let Some(cell) = self.nb_cell_mut(doc_id, cell_id) {
+                cell.output.clear();
+                cell.results.clear();
+                cell.elapsed = Some("skipped".to_string());
+                cell.failed = false;
+            }
+            if let Some((next_doc, next_cell)) = self.cell_queue.pop_front() {
+                self.launch_notebook_cell(next_doc, next_cell, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if source.trim().is_empty() {
+            if let Some((next_doc, next_cell)) = self.cell_queue.pop_front() {
+                self.launch_notebook_cell(next_doc, next_cell, cx);
+            }
+            return;
+        }
+
+        let exec_n = self.next_exec_count;
+        self.next_exec_count += 1;
+        if let Some(cell) = self.nb_cell_mut(doc_id, cell_id) {
+            cell.output.clear();
+            cell.partial.clear();
+            cell.results.clear();
+            cell.pending.clear();
+            cell.exec_count = Some(exec_n);
+            cell.elapsed = None;
+            cell.failed = false;
+            if directives.echo {
+                for line in source.lines() {
+                    cell.output.push(ConsoleLine {
+                        text: format!("> {line}").into(),
+                        kind: LineKind::Input,
+                    });
+                }
+            }
+        }
+        self.push_line(&format!("── cell [{exec_n}]"), LineKind::Note);
+        self.active_cell = Some((doc_id, cell_id));
+        self.last_run_was_script = false;
+        self.start(source, file, true, 0, cx);
+    }
+
+    fn nb_insert_cell(
+        &mut self,
+        doc_id: usize,
+        at_index: usize,
+        kind: crate::notebook::CellKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.doc_index(doc_id) else {
+            return;
+        };
+        let next_cell_id = match &self.docs[idx].kind {
+            DocKind::Notebook(nb) => nb.next_cell_id,
+            _ => return,
+        };
+        let src = crate::notebook::CellSource {
+            kind,
+            source: String::new(),
+        };
+        let mut cell = self.build_nb_cell(doc_id, next_cell_id, src, window, cx);
+        if kind == crate::notebook::CellKind::Markdown {
+            cell.editing = true;
+        }
+        let editor = cell.editor.clone();
+        if let DocKind::Notebook(nb) = &mut self.docs[idx].kind {
+            let pos = at_index.min(nb.cells.len());
+            nb.cells.insert(pos, cell);
+            nb.next_cell_id += 1;
+            nb.selected = pos;
+            nb.dirty = true;
+        }
+        editor.update(cx, |ed, cx| ed.focus(window, cx));
+        cx.notify();
+    }
+
+    fn nb_delete_cell(&mut self, doc_id: usize, cell_id: usize, cx: &mut Context<Self>) {
+        let Some(idx) = self.doc_index(doc_id) else {
+            return;
+        };
+        if let DocKind::Notebook(nb) = &mut self.docs[idx].kind {
+            if nb.cells.len() <= 1 {
+                return;
+            }
+            if let Some(pos) = nb.cells.iter().position(|c| c.id == cell_id) {
+                nb.cells.remove(pos);
+                nb.selected = nb.selected.min(nb.cells.len().saturating_sub(1));
+                nb.dirty = true;
                 cx.notify();
             }
         }
+    }
+
+    fn nb_move_cell(&mut self, doc_id: usize, cell_id: usize, delta: isize, cx: &mut Context<Self>) {
+        let Some(idx) = self.doc_index(doc_id) else {
+            return;
+        };
+        if let DocKind::Notebook(nb) = &mut self.docs[idx].kind {
+            let Some(pos) = nb.cells.iter().position(|c| c.id == cell_id) else {
+                return;
+            };
+            let target = (pos as isize + delta).clamp(0, (nb.cells.len() - 1) as isize) as usize;
+            if target != pos {
+                let cell = nb.cells.remove(pos);
+                nb.cells.insert(target, cell);
+                nb.selected = target;
+                nb.dirty = true;
+                cx.notify();
+            }
+        }
+    }
+
+    fn nb_clear_outputs(&mut self, doc_id: usize, cx: &mut Context<Self>) {
+        let Some(idx) = self.doc_index(doc_id) else {
+            return;
+        };
+        if let DocKind::Notebook(nb) = &mut self.docs[idx].kind {
+            for cell in &mut nb.cells {
+                cell.output.clear();
+                cell.partial.clear();
+                cell.results.clear();
+                cell.pending.clear();
+                cell.exec_count = None;
+                cell.elapsed = None;
+                cell.failed = false;
+            }
+            cx.notify();
+        }
+    }
+
+    fn nb_export_script(&mut self, doc_id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(nb_doc) = self.nb_collect_doc(doc_id, cx) else {
+            return;
+        };
+        let script = crate::notebook::export_script(&nb_doc);
+        let base = self
+            .doc_index(doc_id)
+            .map(|i| self.docs[i].title())
+            .unwrap_or_else(|| "notebook".to_string());
+        let stem = base
+            .strip_suffix(".bl.md")
+            .or_else(|| base.strip_suffix(".bln"))
+            .unwrap_or(&base);
+        self.add_script(None, &format!("{stem}.bl"), &script, window, cx);
+        self.status = format!("Exported {stem}.bl").into();
     }
 
     /// Open `path` in a tab, or show the tab that already has it. Tabular
@@ -938,7 +1452,8 @@ impl Studio {
     fn open_path(&mut self, path: &Path, as_text: bool, window: &mut Window, cx: &mut Context<Self>) {
         let format = if as_text { None } else { viewer::Format::of(path) };
         let image = if as_text { None } else { image_format(path) };
-        let in_viewer = format.is_some() || image.is_some();
+        let is_notebook = !as_text && crate::notebook::is_notebook_path(path);
+        let in_viewer = format.is_some() || image.is_some() || is_notebook;
         let already = self.docs.iter().position(|doc| {
             doc.path.as_deref() == Some(path) && doc.editor().is_none() == in_viewer
         });
@@ -947,6 +1462,19 @@ impl Studio {
             return;
         }
         let name = file_name(path);
+
+        if is_notebook {
+            match std::fs::read_to_string(path) {
+                Ok(text) => {
+                    self.add_notebook(Some(path.to_path_buf()), &name, &text, window, cx);
+                    self.persist_workspace();
+                    self.status = format!("Opened notebook {name}").into();
+                }
+                Err(error) => self.status = format!("Cannot open {name}: {error}").into(),
+            }
+            cx.notify();
+            return;
+        }
 
         if let Some(image) = image {
             let too_large = std::fs::metadata(path)
@@ -1024,7 +1552,11 @@ impl Studio {
         let Some(example) = crate::library::examples().get(index) else {
             return;
         };
-        self.add_script(None, &example.name, example.source, window, cx);
+        if example.name.ends_with(".bln") {
+            self.add_notebook(None, &example.name, example.source, window, cx);
+        } else {
+            self.add_script(None, &example.name, example.source, window, cx);
+        }
         self.status = format!("Example {} opened as a copy", example.name).into();
     }
 
@@ -1146,8 +1678,20 @@ impl Studio {
         // An example keeps its name; anything else is a new script.
         let suggested = self
             .doc_index(id)
-            .map(|index| self.docs[index].name.clone())
-            .filter(|name| name.ends_with(".bl"))
+            .map(|index| {
+                let doc = &self.docs[index];
+                if matches!(doc.kind, DocKind::Notebook(_)) {
+                    if doc.name.ends_with(".bln") || doc.name.ends_with(".bl.md") {
+                        doc.name.clone()
+                    } else {
+                        "untitled.bln".to_string()
+                    }
+                } else if doc.name.ends_with(".bl") {
+                    doc.name.clone()
+                } else {
+                    "untitled.bl".to_string()
+                }
+            })
             .unwrap_or_else(|| "untitled.bl".to_string());
         cx.prompt_for_new_path(&directory, Some(&suggested))
     }
@@ -1222,7 +1766,7 @@ impl Studio {
             return;
         };
         let id = doc.id;
-        if doc.editor().is_none() {
+        if !doc.is_saveable() {
             self.status = "Nothing to save: this tab is a viewer".into();
             cx.notify();
             return;
@@ -1243,22 +1787,30 @@ impl Studio {
         .detach();
     }
 
-    /// Write a script tab to `path` and make that its file. Returns whether
-    /// the write succeeded.
+    /// Write a script or notebook tab to `path` and make that its file. Returns
+    /// whether the write succeeded.
     fn write_doc(&mut self, id: usize, path: &Path, cx: &mut Context<Self>) -> bool {
         let Some(index) = self.doc_index(id) else {
             return false;
         };
-        let Some(editor) = self.docs[index].editor().cloned() else {
-            return false;
+        let text = match &self.docs[index].kind {
+            DocKind::Script { editor, .. } => editor.read(cx).value().to_string(),
+            DocKind::Notebook(_) => {
+                let Some(nb_doc) = self.nb_collect_doc(id, cx) else {
+                    return false;
+                };
+                crate::notebook::serialize(&nb_doc)
+            }
+            DocKind::Table { .. } | DocKind::Image(_) => return false,
         };
-        let text = editor.read(cx).value().to_string();
         let saved = match std::fs::write(path, text) {
             Ok(()) => {
                 let doc = &mut self.docs[index];
                 doc.path = Some(path.to_path_buf());
-                if let DocKind::Script { dirty, .. } = &mut doc.kind {
-                    *dirty = false;
+                match &mut doc.kind {
+                    DocKind::Script { dirty, .. } => *dirty = false,
+                    DocKind::Notebook(nb) => nb.dirty = false,
+                    DocKind::Table { .. } | DocKind::Image(_) => {}
                 }
                 self.persist_workspace();
                 self.status = format!("Saved {}", file_name(path)).into();
@@ -1276,6 +1828,11 @@ impl Studio {
     fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
         self.add_script(None, "untitled", "", window, cx);
         self.status = "New file".into();
+    }
+
+    fn new_notebook(&mut self, _: &NewNotebook, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_notebook(None, "untitled.bln", crate::notebook::STARTER, window, cx);
+        self.status = "New notebook".into();
     }
 
     fn format_document(&mut self, _: &FormatDocument, window: &mut Window, cx: &mut Context<Self>) {
@@ -1555,6 +2112,26 @@ impl Studio {
             }
             // The newest result is the one just asked for.
             self.selected_result = self.results.len() - 1;
+        }
+        for doc in &mut self.docs {
+            let DocKind::Notebook(nb) = &mut doc.kind else {
+                continue;
+            };
+            for cell in &mut nb.cells {
+                for view in std::mem::take(&mut cell.pending) {
+                    let shown = match view {
+                        ResultView::Table(view) => Shown::Table(Self::table_pane(view, window, cx)),
+                        ResultView::Plot(svg) => Shown::Plot {
+                            image: Arc::new(Image::from_bytes(
+                                ImageFormat::Svg,
+                                svg.as_bytes().to_vec(),
+                            )),
+                            svg,
+                        },
+                    };
+                    cell.results.push(shown);
+                }
+            }
         }
     }
 
@@ -1870,6 +2447,9 @@ impl Studio {
                     .h_full()
                     .bordered(false)
                     .into_any_element(),
+                DocKind::Notebook(nb) => self
+                    .render_notebook(doc.id, doc.path.clone(), nb, cx)
+                    .into_any_element(),
                 DocKind::Image(image) => picture(image, 16.).into_any_element(),
                 DocKind::Table {
                     format,
@@ -2026,6 +2606,363 @@ impl Studio {
                     .children(tabs),
             )
             .child(div().flex_1().min_h_0().child(body))
+    }
+
+    fn render_notebook(
+        &self,
+        doc_id: usize,
+        path: Option<PathBuf>,
+        nb: &NotebookState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let danger = theme.danger;
+        let warning = theme.warning;
+        let fg = theme.foreground;
+        let muted_bg = theme.muted;
+        let title_bg = theme.title_bar;
+        let mono = theme.mono_font_family.clone();
+
+        let total_cells = nb.cells.len();
+        let running = self.running;
+        let active_cell = self.active_cell;
+
+        let cell_cards: Vec<_> = nb
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(cell_index, cell)| {
+                let cell_id = cell.id;
+                let is_selected = cell_index == nb.selected;
+                let is_running = active_cell == Some((doc_id, cell_id));
+                let is_code = cell.kind == crate::notebook::CellKind::Code;
+                let source_text = cell.editor.read(cx).value().to_string();
+                let line_count = source_text.lines().count().max(1);
+                let directives = if is_code {
+                    crate::notebook::CellSource::code(source_text.clone()).directives()
+                } else {
+                    crate::notebook::Directives::default()
+                };
+                let badges = directives.badges();
+
+                let card_border = if cell.failed {
+                    danger
+                } else if is_selected {
+                    primary
+                } else {
+                    border
+                };
+
+                let status_label = if is_code {
+                    let exec = cell
+                        .exec_count
+                        .map(|n| format!("[{n}]"))
+                        .unwrap_or_else(|| "[ ]".to_string());
+                    if is_running {
+                        format!("Code {exec} · running…")
+                    } else if let Some(elapsed) = &cell.elapsed {
+                        format!("Code {exec} · {elapsed}")
+                    } else {
+                        format!("Code {exec}")
+                    }
+                } else {
+                    "Markdown".to_string()
+                };
+
+                let editor_height = if is_code {
+                    (line_count.clamp(2, 24) as f32) * 20. + 22.
+                } else {
+                    (line_count.clamp(3, 18) as f32) * 20. + 22.
+                };
+
+                let body_el = if is_code || cell.editing {
+                    div()
+                        .h(px(editor_height))
+                        .w_full()
+                        .child(Editor::new(&cell.editor).h_full().bordered(false))
+                        .into_any_element()
+                } else {
+                    render_markdown_preview(&source_text, muted, border, muted_bg, mono.clone())
+                        .into_any_element()
+                };
+
+                let has_output = !cell.output.is_empty() || !cell.results.is_empty();
+                let output_lines: Vec<_> = cell
+                    .output
+                    .iter()
+                    .map(|line| {
+                        let color = match line.kind {
+                            LineKind::Output => fg,
+                            LineKind::Input => primary,
+                            LineKind::Warning => warning,
+                            LineKind::Error => danger,
+                            LineKind::Note => muted,
+                        };
+                        div().text_color(color).child(line.text.clone())
+                    })
+                    .collect();
+
+                let result_els: Vec<_> = cell
+                    .results
+                    .iter()
+                    .map(|shown| match shown {
+                        Shown::Table(pane) => {
+                            let rows = pane.view.rows.len();
+                            let h = ((rows.min(8) as f32) * 28. + 36.).clamp(80., 240.);
+                            div()
+                                .h(px(h))
+                                .w_full()
+                                .border_t_1()
+                                .border_color(border)
+                                .child(DataTable::new(&pane.state).stripe(true))
+                                .into_any_element()
+                        }
+                        Shown::Plot { image, .. } => div()
+                            .h(px(280.))
+                            .w_full()
+                            .border_t_1()
+                            .border_color(border)
+                            .child(picture(image, 8.))
+                            .into_any_element(),
+                    })
+                    .collect();
+
+                v_flex()
+                    .id(("nb-cell", doc_id * 10_000 + cell_id))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(card_border)
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(idx) = this.doc_index(doc_id) {
+                                if let DocKind::Notebook(nb) = &mut this.docs[idx].kind {
+                                    if nb.selected != cell_index {
+                                        nb.selected = cell_index;
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                        }),
+                    )
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .gap_1()
+                            .items_center()
+                            .bg(title_bg)
+                            .border_b_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(mono.clone())
+                                    .text_color(if cell.failed { danger } else { muted })
+                                    .child(status_label),
+                            )
+                            .children(badges.into_iter().map(|badge| {
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(muted_bg)
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(badge)
+                            }))
+                            .child(div().flex_1())
+                            .when(is_code, |bar| {
+                                bar.child(
+                                    Button::new(("nb-run", doc_id * 10_000 + cell_id))
+                                        .small()
+                                        .ghost()
+                                        .label(if is_running { "Running…" } else { "▶ Run" })
+                                        .disabled(running)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.run_notebook_cell(doc_id, cell_id, cx)
+                                        })),
+                                )
+                            })
+                            .when(!is_code, |bar| {
+                                let editing = cell.editing;
+                                bar.child(
+                                    Button::new(("nb-edit-md", doc_id * 10_000 + cell_id))
+                                        .small()
+                                        .ghost()
+                                        .label(if editing { "Preview" } else { "Edit" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(c) = this.nb_cell_mut(doc_id, cell_id) {
+                                                c.editing = !c.editing;
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            })
+                            .when(cell_index > 0, |bar| {
+                                bar.child(
+                                    Button::new(("nb-up", doc_id * 10_000 + cell_id))
+                                        .small()
+                                        .ghost()
+                                        .label("↑")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.nb_move_cell(doc_id, cell_id, -1, cx)
+                                        })),
+                                )
+                            })
+                            .when(cell_index + 1 < total_cells, |bar| {
+                                bar.child(
+                                    Button::new(("nb-down", doc_id * 10_000 + cell_id))
+                                        .small()
+                                        .ghost()
+                                        .label("↓")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.nb_move_cell(doc_id, cell_id, 1, cx)
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(("nb-add-below", doc_id * 10_000 + cell_id))
+                                    .small()
+                                    .ghost()
+                                    .label("+")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.nb_insert_cell(
+                                            doc_id,
+                                            cell_index + 1,
+                                            crate::notebook::CellKind::Code,
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                            .when(total_cells > 1, |bar| {
+                                bar.child(
+                                    Button::new(("nb-del", doc_id * 10_000 + cell_id))
+                                        .small()
+                                        .ghost()
+                                        .label("×")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.nb_delete_cell(doc_id, cell_id, cx)
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(body_el)
+                    .when(has_output, |card| {
+                        card.child(
+                            v_flex()
+                                .border_t_1()
+                                .border_color(border)
+                                .bg(muted_bg.opacity(0.35))
+                                .when(!output_lines.is_empty(), |box_el| {
+                                    box_el.child(
+                                        v_flex()
+                                            .px_3()
+                                            .py_2()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .children(output_lines),
+                                    )
+                                })
+                                .children(result_els),
+                        )
+                    })
+            })
+            .collect();
+
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        Button::new(("nb-run-all", doc_id))
+                            .small()
+                            .primary()
+                            .label("Run All  F5")
+                            .disabled(running)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.run_all_notebook_cells(doc_id, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(("nb-add-code", doc_id))
+                            .small()
+                            .ghost()
+                            .label("+ Code")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.nb_insert_cell(
+                                    doc_id,
+                                    total_cells,
+                                    crate::notebook::CellKind::Code,
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        Button::new(("nb-add-md", doc_id))
+                            .small()
+                            .ghost()
+                            .label("+ Markdown")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.nb_insert_cell(
+                                    doc_id,
+                                    total_cells,
+                                    crate::notebook::CellKind::Markdown,
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        Button::new(("nb-clear", doc_id))
+                            .small()
+                            .ghost()
+                            .label("Clear Outputs")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.nb_clear_outputs(doc_id, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(("nb-export-bl", doc_id))
+                            .small()
+                            .ghost()
+                            .label("Export .bl")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.nb_export_script(doc_id, window, cx)
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .when_some(path, |bar, path| {
+                        bar.child(
+                            Button::new(("nb-as-text", doc_id))
+                                .small()
+                                .ghost()
+                                .label("Open as Text")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_path(&path, true, window, cx)
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id(("nb-scroll", doc_id))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(v_flex().p_4().gap_3().children(cell_cards)),
+            )
     }
 
     fn render_console(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2726,6 +3663,7 @@ impl Render for Studio {
             .on_action(cx.listener(Self::open_file))
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(Self::new_file))
+            .on_action(cx.listener(Self::new_notebook))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::format_document))
             .on_action(cx.listener(Self::clear_console))
@@ -3053,6 +3991,102 @@ fn format_filter_clause(column: &str, value: &str) -> String {
     } else {
         format!("{column}={value}")
     }
+}
+
+/// Lightweight native Markdown preview for notebook prose cells (headings,
+/// blockquotes, bullet lists, non-BioLang fenced blocks, and paragraphs).
+fn render_markdown_preview(
+    text: &str,
+    muted: gpui_kit::Hsla,
+    border: gpui_kit::Hsla,
+    muted_bg: gpui_kit::Hsla,
+    mono: SharedString,
+) -> impl IntoElement {
+    let mut blocks: Vec<gpui_kit::AnyElement> = Vec::new();
+    let mut in_fence = false;
+    let mut fence_lines: Vec<String> = Vec::new();
+
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            if in_fence {
+                blocks.push(
+                    div()
+                        .p_2()
+                        .rounded_sm()
+                        .bg(muted_bg)
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .child(fence_lines.join("\n"))
+                        .into_any_element(),
+                );
+                fence_lines.clear();
+                in_fence = false;
+            } else {
+                in_fence = true;
+            }
+            continue;
+        }
+        if in_fence {
+            fence_lines.push(line.to_string());
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(heading) = trimmed.strip_prefix("### ") {
+            blocks.push(
+                div()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(heading.to_string())
+                    .into_any_element(),
+            );
+        } else if let Some(heading) = trimmed.strip_prefix("## ") {
+            blocks.push(
+                div()
+                    .text_base()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(heading.to_string())
+                    .into_any_element(),
+            );
+        } else if let Some(heading) = trimmed.strip_prefix("# ") {
+            blocks.push(
+                div()
+                    .text_lg()
+                    .font_weight(gpui_kit::FontWeight::BOLD)
+                    .child(heading.to_string())
+                    .into_any_element(),
+            );
+        } else if let Some(quote) = trimmed.strip_prefix("> ") {
+            blocks.push(
+                div()
+                    .pl_3()
+                    .border_l_2()
+                    .border_color(border)
+                    .text_sm()
+                    .text_color(muted)
+                    .child(quote.to_string())
+                    .into_any_element(),
+            );
+        } else if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            blocks.push(
+                div()
+                    .pl_3()
+                    .text_sm()
+                    .child(format!("• {item}"))
+                    .into_any_element(),
+            );
+        } else {
+            blocks.push(div().text_sm().child(trimmed.to_string()).into_any_element());
+        }
+    }
+
+    v_flex().px_3().py_2().gap_1p5().children(blocks)
 }
 
 impl TableDelegate for Grid {

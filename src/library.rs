@@ -47,7 +47,11 @@ pub fn examples() -> &'static [Example] {
 fn collect(directory: &'static Dir<'static>, out: &mut Vec<Example>) {
     for file in directory.files() {
         let path = file.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("bl") {
+        let is_example = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|ext| ext == "bl" || ext == "bln");
+        if !is_example {
             continue;
         }
         let Some(source) = file.contents_utf8() else {
@@ -157,13 +161,32 @@ mod tests {
         // An example that no longer parses would open in the editor as an
         // error; the repository's own check covers running them.
         for example in examples() {
-            assert_eq!(
-                crate::session::syntax_error(example.source),
-                None,
-                "{}/{} does not parse",
-                example.group,
-                example.name
-            );
+            if example.name.ends_with(".bln") {
+                let doc = crate::notebook::parse(example.source);
+                for (index, cell) in doc
+                    .cells
+                    .iter()
+                    .filter(|c| c.kind == crate::notebook::CellKind::Code)
+                    .enumerate()
+                {
+                    assert_eq!(
+                        crate::session::syntax_error(&cell.source),
+                        None,
+                        "{}/{} cell {} does not parse",
+                        example.group,
+                        example.name,
+                        index + 1
+                    );
+                }
+            } else {
+                assert_eq!(
+                    crate::session::syntax_error(example.source),
+                    None,
+                    "{}/{} does not parse",
+                    example.group,
+                    example.name
+                );
+            }
         }
     }
 
