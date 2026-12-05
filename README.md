@@ -57,8 +57,8 @@ when no CLI paths are given.
 - `src/select.rs`: what Ctrl+Enter runs.
 - `src/viewer.rs`, `src/table.rs`, `src/table_stats.rs`: reading tabular, sequence, alignment, and signal files (CSV/TSV, BED, GFF/GTF, VCF, FASTA, FASTQ, SAM, BAM, bigWig, plus `.gz`/`.bgz`), structured/genomic table filtering, live column statistics with sparkline histograms, and one-click Quick-Plot SVG histograms/bar charts.
 - `src/bin/biolang_view.rs`: standalone lightweight `biolang-view` file inspector binary.
-- `src/palette.rs`: Command Palette (`Ctrl+Shift+P`) and Quick File Open ranking.
-- `src/editor_lsp.rs`, `src/complete.rs`: native editor intelligence — hover docs (builtins, live session variables/columns, local definitions), Go-to-Definition (`F12` / `Ctrl+Click`), and `.` completions for live tables & pipe lambdas.
+- `src/palette.rs`: Command Palette (`Ctrl+Shift+P`), Quick File Open, and `@` Document Symbol / Notebook Heading jump (`Edit > Go to Symbol…`).
+- `src/editor_lsp.rs`, `src/complete.rs`: native editor intelligence — hover docs (builtins, live session variables/columns, local definitions), same-file & cross-file Go-to-Definition (`F12` / `Ctrl+Click`), `.` completions for live tables & pipe lambdas, and AST semantic warnings (pipe-aware builtin arity checks, duplicate definitions, unused function locals).
 - `src/settings.rs`, `src/history.rs`: theme, sidebar, and per-project workspace memory (open tabs, active tab, layout mode, Pipe X-Ray, and project-scoped REPL history).
 - `src/api_client.rs`: interactive Bio API Client & Raw HTTP builder (`View > Bio API Client`) covering Ensembl, NCBI, UniProt, ClinVar, gnomAD, GTEx, KEGG, Reactome, GO, STRING, Open Targets, cBioPortal, PDB, GEO, UCSC, BioContainers, nf-core, and raw `http_get`/`http_post`.
 - `src/run_history.rs`: session Run History & Provenance log (duration, status, replay, copy, and reproducible `session_log.bl` export).

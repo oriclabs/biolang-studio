@@ -49,6 +49,7 @@ gpui_kit::actions!(
         FormatDocument,
         FindInFiles,
         OpenPalette,
+        GoToSymbol,
         ClosePalette,
         PalettePrev,
         PaletteNext,
@@ -108,6 +109,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Find", Search),
                 MenuItem::action("Find in Files", FindInFiles),
                 MenuItem::action("Command Palette…", OpenPalette),
+                MenuItem::action("Go to Symbol…", GoToSymbol),
                 MenuItem::action("Format Document", FormatDocument),
             ],
         ),
@@ -207,6 +209,9 @@ pub struct Studio {
     /// The same live session variables (including table columns & record keys),
     /// shared with the editors' completion, hover, and definition providers.
     known_variables: std::rc::Rc<std::cell::RefCell<Vec<Variable>>>,
+    /// Active workspace root shared with editor LSP definition providers for
+    /// cross-file Go-to-Definition.
+    known_workspace: std::rc::Rc<std::cell::RefCell<Option<PathBuf>>>,
     inspector: InspectorTab,
     /// Collect per-stage `|>` metrics on each run.
     trace_pipes: bool,
@@ -677,6 +682,7 @@ impl Studio {
             term_history: crate::history::History::default(),
             variables: Vec::new(),
             known_variables: Default::default(),
+            known_workspace: Default::default(),
             inspector: InspectorTab::Variables,
             trace_pipes: saved_workspace.trace_pipes,
             pipe_stages: Vec::new(),
@@ -1094,6 +1100,16 @@ impl Studio {
         cx.notify();
     }
 
+    fn go_to_symbol(&mut self, _: &GoToSymbol, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = true;
+        self.palette_selected = 0;
+        self.palette_input.update(cx, |input, cx| {
+            input.set_value("@", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     fn close_palette(&mut self, _: &ClosePalette, _: &mut Window, cx: &mut Context<Self>) {
         if self.palette_open {
             self.palette_open = false;
@@ -1102,15 +1118,15 @@ impl Studio {
         }
     }
 
-    fn palette_catalog(&self) -> Vec<crate::palette::PaletteItem> {
+    fn palette_catalog(&self, cx: &App) -> Vec<crate::palette::PaletteItem> {
         use crate::palette::{PaletteItem, PaletteTarget};
         let cmd = |category: &'static str,
                    label: &str,
-                   shortcut: &'static str,
+                   shortcut: &str,
                    id: &'static str| PaletteItem {
             category,
             label: label.to_string(),
-            shortcut,
+            shortcut: shortcut.to_string(),
             target: PaletteTarget::Command(id),
         };
         let mut items = vec![
@@ -1140,11 +1156,59 @@ impl Studio {
             cmd("View", "Clear Console", "Ctrl+L", "clear_console"),
             cmd("View", "Clear Tables and Plots", "", "clear_results"),
         ];
+        // Symbols in the active script or notebook (filterable with `@`).
+        if let Some(doc) = self.active_doc() {
+            match &doc.kind {
+                DocKind::Script { editor, .. } => {
+                    let source = editor.read(cx).value().to_string();
+                    for def in crate::editor_lsp::scan_definitions(&source) {
+                        let (line, col) = crate::editor_lsp::line_col_of(&source, def.name_range.start);
+                        items.push(PaletteItem {
+                            category: "Symbol",
+                            label: format!("{} {}", def.kind, def.name),
+                            shortcut: format!(":{line}"),
+                            target: PaletteTarget::Symbol { line, col },
+                        });
+                    }
+                }
+                DocKind::Notebook(nb) => {
+                    for (cell_ix, cell) in nb.cells.iter().enumerate() {
+                        let text = cell.editor.read(cx).value().to_string();
+                        if cell.kind == crate::notebook::CellKind::Markdown {
+                            if let Some(heading) = text
+                                .lines()
+                                .map(str::trim)
+                                .find(|line| line.starts_with('#'))
+                            {
+                                items.push(PaletteItem {
+                                    category: "Symbol",
+                                    label: heading.trim_start_matches('#').trim().to_string(),
+                                    shortcut: format!("cell {}", cell_ix + 1),
+                                    target: PaletteTarget::NotebookCell(cell_ix),
+                                });
+                            }
+                        } else {
+                            for def in crate::editor_lsp::scan_definitions(&text) {
+                                if matches!(def.kind, "fn" | "pipeline" | "struct" | "enum") {
+                                    items.push(PaletteItem {
+                                        category: "Symbol",
+                                        label: format!("{} {}", def.kind, def.name),
+                                        shortcut: format!("cell {}", cell_ix + 1),
+                                        target: PaletteTarget::NotebookCell(cell_ix),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         for (index, doc) in self.docs.iter().enumerate() {
             items.push(PaletteItem {
                 category: "Tab",
                 label: doc.title(),
-                shortcut: "",
+                shortcut: String::new(),
                 target: PaletteTarget::Tab(index),
             });
         }
@@ -1153,7 +1217,7 @@ impl Studio {
                 items.push(PaletteItem {
                     category: "File",
                     label: entry.name.clone(),
-                    shortcut: "",
+                    shortcut: String::new(),
                     target: PaletteTarget::File(entry.path.clone()),
                 });
             }
@@ -1163,7 +1227,7 @@ impl Studio {
 
     fn palette_matches(&self, cx: &App) -> Vec<crate::palette::PaletteItem> {
         let query = self.palette_input.read(cx).value().to_string();
-        crate::palette::filter(&self.palette_catalog(), &query)
+        crate::palette::filter(&self.palette_catalog(cx), &query)
     }
 
     fn palette_prev(&mut self, _: &PalettePrev, _: &mut Window, cx: &mut Context<Self>) {
@@ -1202,6 +1266,24 @@ impl Studio {
         match item.target {
             PaletteTarget::Tab(index) => self.activate(index, cx),
             PaletteTarget::File(path) => self.open_path(&path, false, window, cx),
+            PaletteTarget::Symbol { line, col } => {
+                if let Some(editor) = self.active_editor() {
+                    let pos = Position::new(line.saturating_sub(1) as u32, col as u32);
+                    editor.update(cx, |editor, cx| {
+                        editor.set_cursor_position(pos, window, cx);
+                        editor.focus(window, cx);
+                    });
+                }
+            }
+            PaletteTarget::NotebookCell(cell_ix) => {
+                if let Some(doc) = self.docs.get_mut(self.active) {
+                    if let DocKind::Notebook(nb) = &mut doc.kind {
+                        if cell_ix < nb.cells.len() {
+                            nb.selected = cell_ix;
+                        }
+                    }
+                }
+            }
             PaletteTarget::Command(id) => match id {
                 "run" => self.run_script(&RunScript, window, cx),
                 "step" => self.run_selection(&RunSelection, window, cx),
@@ -1518,6 +1600,7 @@ impl Studio {
         self.git_diff.clear();
         self.term_cwd = root.clone();
         self.history = crate::history::History::load_for_project(Some(&root));
+        *self.known_workspace.borrow_mut() = Some(root.clone());
         self.workspace = Some(root);
         self.persist_workspace();
         cx.notify();
@@ -1778,6 +1861,7 @@ impl Studio {
         } else {
             "text"
         };
+        let weak_studio = cx.weak_entity();
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .language(language)
@@ -1794,11 +1878,35 @@ impl Studio {
             if is_biolang {
                 let lsp = std::rc::Rc::new(Completions {
                     variables: self.known_variables.clone(),
+                    workspace: self.known_workspace.clone(),
+                    current_path: path.clone(),
                 });
+                let weak_studio = weak_studio.clone();
                 let editor_lsp = editor.lsp_mut();
                 editor_lsp.completion_provider = Some(lsp.clone());
                 editor_lsp.hover_provider = Some(lsp.clone());
                 editor_lsp.definition_provider = Some(lsp);
+                editor_lsp.show_document = Some(std::rc::Rc::new(move |params, window, cx| {
+                    let Some(target_path) = uri_to_path(&params.uri) else {
+                        return false;
+                    };
+                    if !target_path.is_file() {
+                        return false;
+                    }
+                    let selection = params.selection;
+                    let _ = weak_studio.update(cx, |this, cx| {
+                        this.open_path(&target_path, true, window, cx);
+                        if let Some(editor) = this.active_editor() {
+                            if let Some(sel) = selection {
+                                editor.update(cx, |editor, cx| {
+                                    editor.set_cursor_position(sel.start, window, cx);
+                                    editor.focus(window, cx);
+                                });
+                            }
+                        }
+                    });
+                    true
+                }));
             }
             editor
         });
@@ -1846,6 +1954,14 @@ impl Studio {
                 diagnostics.push(
                     Diagnostic::new(range, problem.message)
                         .with_severity(DiagnosticSeverity::Error)
+                        .with_source("biolang"),
+                );
+            }
+            for warn in crate::editor_lsp::semantic_warnings(&source) {
+                let range = position_of(&source, warn.start)..position_of(&source, warn.end);
+                diagnostics.push(
+                    Diagnostic::new(range, warn.message)
+                        .with_severity(DiagnosticSeverity::Warning)
                         .with_source("biolang"),
                 );
             }
@@ -2359,6 +2475,7 @@ impl Studio {
             "text"
         };
         let start_editing = !is_code && source.source.trim().is_empty();
+        let weak_studio = cx.weak_entity();
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .language(language)
@@ -2375,11 +2492,35 @@ impl Studio {
             if is_code {
                 let lsp = std::rc::Rc::new(Completions {
                     variables: self.known_variables.clone(),
+                    workspace: self.known_workspace.clone(),
+                    current_path: None,
                 });
+                let weak_studio = weak_studio.clone();
                 let editor_lsp = editor.lsp_mut();
                 editor_lsp.completion_provider = Some(lsp.clone());
                 editor_lsp.hover_provider = Some(lsp.clone());
                 editor_lsp.definition_provider = Some(lsp);
+                editor_lsp.show_document = Some(std::rc::Rc::new(move |params, window, cx| {
+                    let Some(target_path) = uri_to_path(&params.uri) else {
+                        return false;
+                    };
+                    if !target_path.is_file() {
+                        return false;
+                    }
+                    let selection = params.selection;
+                    let _ = weak_studio.update(cx, |this, cx| {
+                        this.open_path(&target_path, true, window, cx);
+                        if let Some(editor) = this.active_editor() {
+                            if let Some(sel) = selection {
+                                editor.update(cx, |editor, cx| {
+                                    editor.set_cursor_position(sel.start, window, cx);
+                                    editor.focus(window, cx);
+                                });
+                            }
+                        }
+                    });
+                    true
+                }));
             }
             editor
         });
@@ -6952,6 +7093,7 @@ impl Render for Studio {
             .on_action(cx.listener(Self::format_document))
             .on_action(cx.listener(Self::find_in_files))
             .on_action(cx.listener(Self::open_palette))
+            .on_action(cx.listener(Self::go_to_symbol))
             .on_action(cx.listener(Self::close_palette))
             .on_action(cx.listener(Self::clear_console))
             .on_action(cx.listener(Self::clear_results))
@@ -7198,6 +7340,8 @@ fn file_name(path: &Path) -> String {
 /// Completions, hover documentation, and go-to-definition for BioLang editors.
 struct Completions {
     variables: std::rc::Rc<std::cell::RefCell<Vec<Variable>>>,
+    workspace: std::rc::Rc<std::cell::RefCell<Option<PathBuf>>>,
+    current_path: Option<PathBuf>,
 }
 
 impl CompletionProvider for Completions {
@@ -7302,8 +7446,86 @@ impl DefinitionProvider for Completions {
                     ),
                 });
             }
+        } else if let Some((word, origin)) = crate::editor_lsp::word_at(&source, offset) {
+            if let Some(root) = self.workspace.borrow().clone() {
+                if let Some(found) = crate::editor_lsp::find_workspace_definition(
+                    &root,
+                    self.current_path.as_deref(),
+                    &source,
+                    word,
+                ) {
+                    if let (Ok(target_text), Some(uri)) = (
+                        std::fs::read_to_string(&found.path),
+                        path_to_file_uri(&found.path),
+                    ) {
+                        links.push(lsp_types::LocationLink {
+                            origin_selection_range: Some(lsp_types::Range::new(
+                                position_of(&source, origin.start),
+                                position_of(&source, origin.end),
+                            )),
+                            target_uri: uri,
+                            target_range: lsp_types::Range::new(
+                                position_of(&target_text, found.full_range.start),
+                                position_of(&target_text, found.full_range.end),
+                            ),
+                            target_selection_range: lsp_types::Range::new(
+                                position_of(&target_text, found.name_range.start),
+                                position_of(&target_text, found.name_range.end),
+                            ),
+                        });
+                    }
+                }
+            }
         }
         Task::ready(Ok(links))
+    }
+}
+
+fn path_to_file_uri(path: &Path) -> Option<lsp_types::Uri> {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    encoded.push_str("file:///");
+    for b in raw.trim_start_matches('/').bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                encoded.push(b as char);
+            }
+            _ => encoded.push_str(&format!("%{b:02X}")),
+        }
+    }
+    encoded.parse().ok()
+}
+
+fn uri_to_path(uri: &lsp_types::Uri) -> Option<PathBuf> {
+    let s = uri.as_str();
+    let rest = s.strip_prefix("file:///")?;
+    if rest == "current.bl" {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(rest.len());
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    decoded.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let path_str = String::from_utf8(decoded).ok()?;
+    #[cfg(target_os = "windows")]
+    {
+        Some(PathBuf::from(path_str.replace('/', "\\")))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Some(PathBuf::from(format!("/{path_str}")))
     }
 }
 

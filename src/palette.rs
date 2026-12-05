@@ -10,13 +10,15 @@ pub enum PaletteTarget {
     Command(&'static str),
     Tab(usize),
     File(PathBuf),
+    Symbol { line: usize, col: usize },
+    NotebookCell(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteItem {
     pub category: &'static str,
     pub label: String,
-    pub shortcut: &'static str,
+    pub shortcut: String,
     pub target: PaletteTarget,
 }
 
@@ -24,13 +26,24 @@ pub struct PaletteItem {
 /// then substring matches on `label`, then matches on `category`, then
 /// multi-word token matches (all space-separated terms present).
 pub fn filter(items: &[PaletteItem], query: &str) -> Vec<PaletteItem> {
-    let q = query.trim().to_lowercase();
+    let trimmed = query.trim();
+    let (only_symbols, rest) = match trimmed.strip_prefix('@') {
+        Some(after) => (true, after.trim()),
+        None => (false, trimmed),
+    };
+    let q = rest.to_lowercase();
     if q.is_empty() {
-        return items.iter().take(MAX_PALETTE_RESULTS).cloned().collect();
+        return items
+            .iter()
+            .filter(|item| !only_symbols || item.category == "Symbol")
+            .take(MAX_PALETTE_RESULTS)
+            .cloned()
+            .collect();
     }
     let words: Vec<&str> = q.split_whitespace().collect();
     let mut ranked: Vec<(u8, &PaletteItem)> = items
         .iter()
+        .filter(|item| !only_symbols || item.category == "Symbol")
         .filter_map(|item| {
             let label = item.label.to_lowercase();
             let category = item.category.to_lowercase();
@@ -68,7 +81,7 @@ mod tests {
         PaletteItem {
             category,
             label: label.to_string(),
-            shortcut: "",
+            shortcut: String::new(),
             target: PaletteTarget::Command(cmd),
         }
     }
@@ -91,5 +104,18 @@ mod tests {
         assert_eq!(multi[0].label, "Genome Browser");
 
         assert!(filter(&items, "nonexistent").is_empty());
+
+        let with_sym = vec![
+            item("Run", "Run Script", "run"),
+            PaletteItem {
+                category: "Symbol",
+                label: "fn score_gene".into(),
+                shortcut: ":12".into(),
+                target: PaletteTarget::Symbol { line: 12, col: 3 },
+            },
+        ];
+        let syms = filter(&with_sym, "@score");
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0].category, "Symbol");
     }
 }

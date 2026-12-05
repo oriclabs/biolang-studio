@@ -3,11 +3,31 @@
 //! - Go-to-Definition (`fn`, `let`, `const`, `pipeline`, `struct`, `enum`)
 //! - Dot completions for live `Table` columns and `Record` keys (including pipe lambdas)
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use bl_core::ast::{Expr, Program, RecordEntry, Stmt, StringPart};
+use bl_core::span::Spanned;
+use bl_core::value::Arity;
 
 use crate::complete::{prefix_start, Candidate, Kind};
 use crate::session::Variable;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticWarning {
+    pub start: usize,
+    pub end: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceDefinition {
+    pub path: PathBuf,
+    pub full_range: Range<usize>,
+    pub name_range: Range<usize>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymbolDef {
@@ -234,6 +254,695 @@ pub fn find_definition(
     Some((origin, def.full_range.clone(), def.name_range.clone()))
 }
 
+/// Search workspace `.bl` files for a top-level definition of `symbol` when it
+/// is not defined in the current file. Checks `import`ed files first, then
+/// sibling `.bl` files up to a safe file limit.
+pub fn find_workspace_definition(
+    root: &Path,
+    current_path: Option<&Path>,
+    source: &str,
+    symbol: &str,
+) -> Option<WorkspaceDefinition> {
+    let mut candidates = Vec::new();
+    let base_dir = current_path
+        .and_then(Path::parent)
+        .unwrap_or(root);
+
+    // 1. Prioritize explicitly imported local modules (`import "foo.bl"` / `from "foo" import ...`).
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
+            if let Some(quoted) = extract_first_quoted(trimmed) {
+                let mut rel = base_dir.join(quoted);
+                if !rel.exists() && rel.extension().is_none() {
+                    rel.set_extension("bl");
+                }
+                if rel.is_file() {
+                    candidates.push(rel);
+                }
+            }
+        }
+    }
+
+    // 2. Bounded scan of `.bl` files in the workspace.
+    collect_bl_files(root, &mut candidates, 200);
+
+    let mut seen = HashSet::new();
+    for path in candidates {
+        if current_path.is_some_and(|cur| cur == path) || !seen.insert(path.clone()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let defs = scan_definitions(&text);
+        if let Some(def) = defs
+            .into_iter()
+            .find(|d| d.name == symbol && matches!(d.kind, "fn" | "pipeline" | "struct" | "enum" | "const" | "let"))
+        {
+            return Some(WorkspaceDefinition {
+                path,
+                full_range: def.full_range,
+                name_range: def.name_range,
+            });
+        }
+    }
+    None
+}
+
+fn extract_first_quoted(line: &str) -> Option<&str> {
+    let start = line.find('"')? + 1;
+    let end = line[start..].find('"')?;
+    Some(&line[start..start + end])
+}
+
+fn collect_bl_files(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        if out.len() >= limit {
+            return;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || matches!(name.as_ref(), "target" | "node_modules" | "__pycache__") {
+            continue;
+        }
+        if path.is_dir() {
+            subdirs.push(path);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("bl"))
+        {
+            out.push(path);
+        }
+    }
+    for sub in subdirs {
+        collect_bl_files(&sub, out, limit);
+    }
+}
+
+/// Convert a byte offset in `source` to 1-based `(line, col)`.
+pub fn line_col_of(source: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(source.len());
+    let before = &source[..offset];
+    let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = before
+        .rsplit_once('\n')
+        .map_or(before.chars().count(), |(_, tail)| tail.chars().count());
+    (line, col)
+}
+
+fn builtin_arities() -> &'static HashMap<String, Arity> {
+    static ARITIES: OnceLock<HashMap<String, Arity>> = OnceLock::new();
+    ARITIES.get_or_init(|| bl_runtime::builtins::all_builtin_arities().into_iter().collect())
+}
+
+/// Produce low-noise semantic warnings for a BioLang script:
+/// - Builtin arity mismatches (pipe-aware, skips named/spread args and shadowed names)
+/// - Duplicate top-level `fn`/`pipeline`/`struct`/`enum`/`const` declarations
+/// - Unused local `let` bindings inside `fn` bodies (ignoring `_`-prefixed names)
+pub fn semantic_warnings(source: &str) -> Vec<SemanticWarning> {
+    let Ok(tokens) = bl_lexer::Lexer::new(source).tokenize() else {
+        return Vec::new();
+    };
+    let Ok(parsed) = bl_parser::Parser::new(tokens).parse() else {
+        return Vec::new();
+    };
+    if parsed.has_errors() {
+        return Vec::new();
+    }
+    analyze_program(&parsed.program)
+}
+
+fn analyze_program(program: &Program) -> Vec<SemanticWarning> {
+    let mut warnings = Vec::new();
+    let mut shadowed: HashSet<String> = HashSet::new();
+    let mut top_defs: HashSet<String> = HashSet::new();
+
+    for stmt in &program.stmts {
+        match &stmt.node {
+            Stmt::Fn { name, .. }
+            | Stmt::Pipeline { name, .. }
+            | Stmt::Struct { name, .. }
+            | Stmt::Enum { name, .. }
+            | Stmt::Const { name, .. } => {
+                shadowed.insert(name.clone());
+                if !top_defs.insert(name.clone()) {
+                    warnings.push(SemanticWarning {
+                        start: stmt.span.start,
+                        end: stmt.span.end.max(stmt.span.start + 1),
+                        message: format!("duplicate definition of '{name}'"),
+                    });
+                }
+            }
+            Stmt::Let { name, .. } => {
+                shadowed.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+
+    for stmt in &program.stmts {
+        check_stmt_arities(stmt, &shadowed, &mut warnings);
+        if let Stmt::Fn { body, .. } = &stmt.node {
+            check_unused_locals(body, &mut warnings);
+        }
+    }
+
+    warnings
+}
+
+fn check_unused_locals(body: &[Spanned<Stmt>], warnings: &mut Vec<SemanticWarning>) {
+    let mut locals: Vec<(String, usize, usize, usize)> = Vec::new();
+    for (idx, stmt) in body.iter().enumerate() {
+        if let Stmt::Let { name, .. } = &stmt.node {
+            if !name.starts_with('_') {
+                locals.push((name.clone(), idx, stmt.span.start, stmt.span.end));
+            }
+        }
+    }
+    if locals.is_empty() {
+        return;
+    }
+    for (name, def_idx, start, end) in locals {
+        let mut used = false;
+        for later in &body[def_idx + 1..] {
+            if stmt_mentions(later, &name) {
+                used = true;
+                break;
+            }
+        }
+        if !used {
+            warnings.push(SemanticWarning {
+                start,
+                end: end.max(start + 1),
+                message: format!("unused local variable '{name}' (prefix with _{name} to silence)"),
+            });
+        }
+    }
+}
+
+fn stmt_mentions(stmt: &Spanned<Stmt>, target: &str) -> bool {
+    match &stmt.node {
+        Stmt::Let { value, .. } | Stmt::Const { value, .. } => expr_mentions(value, target),
+        Stmt::Assign { name, value } | Stmt::NilAssign { name, value } => {
+            name == target || expr_mentions(value, target)
+        }
+        Stmt::IndexAssign { name, index, value } => {
+            name == target || expr_mentions(index, target) || expr_mentions(value, target)
+        }
+        Stmt::Expr(e) | Stmt::Yield(e) | Stmt::Defer(e) => expr_mentions(e, target),
+        Stmt::Return(opt) => opt.as_ref().is_some_and(|e| expr_mentions(e, target)),
+        Stmt::Assert { condition, message } => {
+            expr_mentions(condition, target)
+                || message.as_ref().is_some_and(|m| expr_mentions(m, target))
+        }
+        Stmt::For {
+            iter,
+            when_guard,
+            body,
+            else_body,
+            ..
+        } => {
+            expr_mentions(iter, target)
+                || when_guard.as_ref().is_some_and(|g| expr_mentions(g, target))
+                || body.iter().any(|s| stmt_mentions(s, target))
+                || else_body
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|s| stmt_mentions(s, target)))
+        }
+        Stmt::ParallelFor { iter, body, .. } => {
+            expr_mentions(iter, target) || body.iter().any(|s| stmt_mentions(s, target))
+        }
+        Stmt::While { condition, body } | Stmt::Unless { condition, body } => {
+            expr_mentions(condition, target) || body.iter().any(|s| stmt_mentions(s, target))
+        }
+        Stmt::Guard {
+            condition,
+            else_body,
+        } => expr_mentions(condition, target) || else_body.iter().any(|s| stmt_mentions(s, target)),
+        Stmt::With { expr, body } => {
+            expr_mentions(expr, target) || body.iter().any(|s| stmt_mentions(s, target))
+        }
+        Stmt::DestructLet { value, .. } => expr_mentions(value, target),
+        Stmt::Fn { body, where_clause, .. } => {
+            where_clause.as_ref().is_some_and(|w| expr_mentions(w, target))
+                || body.iter().any(|s| stmt_mentions(s, target))
+        }
+        Stmt::Pipeline { body, .. } => body.iter().any(|s| stmt_mentions(s, target)),
+        Stmt::Stage { expr, .. } => expr_mentions(expr, target),
+        Stmt::Impl { methods, .. } => methods.iter().any(|s| stmt_mentions(s, target)),
+        Stmt::Break
+        | Stmt::Continue
+        | Stmt::Import { .. }
+        | Stmt::FromImport { .. }
+        | Stmt::Enum { .. }
+        | Stmt::Struct { .. }
+        | Stmt::Trait { .. }
+        | Stmt::TypeAlias { .. } => false,
+    }
+}
+
+fn expr_mentions(expr: &Spanned<Expr>, target: &str) -> bool {
+    match &expr.node {
+        Expr::Ident(name) => name == target,
+        Expr::Unary { expr, .. }
+        | Expr::Formula(expr)
+        | Expr::Await(expr)
+        | Expr::TypeCast { expr, .. } => expr_mentions(expr, target),
+        Expr::Binary { left, right, .. }
+        | Expr::Pipe { left, right }
+        | Expr::TapPipe { left, right }
+        | Expr::NullCoalesce { left, right }
+        | Expr::In { left, right, .. } => {
+            expr_mentions(left, target) || expr_mentions(right, target)
+        }
+        Expr::PipeInto { value, name } => name == target || expr_mentions(value, target),
+        Expr::ThenPipe { left, right, .. } => {
+            expr_mentions(left, target) || expr_mentions(right, target)
+        }
+        Expr::Call { callee, args } => {
+            expr_mentions(callee, target) || args.iter().any(|a| expr_mentions(&a.value, target))
+        }
+        Expr::Field { object, .. } => expr_mentions(object, target),
+        Expr::Index { object, index } => {
+            expr_mentions(object, target) || expr_mentions(index, target)
+        }
+        Expr::Slice {
+            object,
+            start,
+            end,
+            step,
+        } => {
+            expr_mentions(object, target)
+                || start.as_ref().is_some_and(|e| expr_mentions(e, target))
+                || end.as_ref().is_some_and(|e| expr_mentions(e, target))
+                || step.as_ref().is_some_and(|e| expr_mentions(e, target))
+        }
+        Expr::Lambda { body, .. } => expr_mentions(body, target),
+        Expr::Block(stmts) | Expr::DoBlock { body: stmts, .. } => {
+            stmts.iter().any(|s| stmt_mentions(s, target))
+        }
+        Expr::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            expr_mentions(condition, target)
+                || then_body.iter().any(|s| stmt_mentions(s, target))
+                || else_body
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|s| stmt_mentions(s, target)))
+        }
+        Expr::List(items) | Expr::SetLiteral(items) | Expr::TupleLit(items) => {
+            items.iter().any(|e| expr_mentions(e, target))
+        }
+        Expr::Record(entries) => entries.iter().any(|e| match e {
+            RecordEntry::Field(_, v) | RecordEntry::Spread(v) => expr_mentions(v, target),
+        }),
+        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_mentions(v, target)),
+        Expr::Match { expr, arms } => {
+            expr_mentions(expr, target)
+                || arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(|g| expr_mentions(g, target))
+                        || expr_mentions(&arm.body, target)
+                })
+        }
+        Expr::TryCatch {
+            body, catch_body, ..
+        } => {
+            body.iter().any(|s| stmt_mentions(s, target))
+                || catch_body.iter().any(|s| stmt_mentions(s, target))
+        }
+        Expr::StringInterp(parts) => parts.iter().any(|p| match p {
+            StringPart::Lit(_) => false,
+            StringPart::Expr(e) | StringPart::Formatted(e, _) => expr_mentions(e, target),
+        }),
+        Expr::Range { start, end, .. } => {
+            expr_mentions(start, target) || expr_mentions(end, target)
+        }
+        Expr::ListComp {
+            expr,
+            iter,
+            condition,
+            ..
+        } => {
+            expr_mentions(expr, target)
+                || expr_mentions(iter, target)
+                || condition.as_ref().is_some_and(|c| expr_mentions(c, target))
+        }
+        Expr::MapComp {
+            key,
+            value,
+            iter,
+            condition,
+            ..
+        } => {
+            expr_mentions(key, target)
+                || expr_mentions(value, target)
+                || expr_mentions(iter, target)
+                || condition.as_ref().is_some_and(|c| expr_mentions(c, target))
+        }
+        Expr::Ternary {
+            value,
+            condition,
+            else_value,
+        } => {
+            expr_mentions(value, target)
+                || expr_mentions(condition, target)
+                || expr_mentions(else_value, target)
+        }
+        Expr::ChainedCmp { operands, .. } => operands.iter().any(|e| expr_mentions(e, target)),
+        Expr::Given { arms, otherwise } => {
+            arms.iter()
+                .any(|(c, v)| expr_mentions(c, target) || expr_mentions(v, target))
+                || otherwise.as_ref().is_some_and(|o| expr_mentions(o, target))
+        }
+        Expr::Retry { count, delay, body } => {
+            expr_mentions(count, target)
+                || delay.as_ref().is_some_and(|d| expr_mentions(d, target))
+                || body.iter().any(|s| stmt_mentions(s, target))
+        }
+        Expr::Nil
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::DnaLit(_)
+        | Expr::RnaLit(_)
+        | Expr::ProteinLit(_)
+        | Expr::QualLit(_)
+        | Expr::Regex { .. } => false,
+    }
+}
+
+fn check_stmt_arities(
+    stmt: &Spanned<Stmt>,
+    shadowed: &HashSet<String>,
+    warnings: &mut Vec<SemanticWarning>,
+) {
+    match &stmt.node {
+        Stmt::Let { value, .. }
+        | Stmt::Const { value, .. }
+        | Stmt::Assign { value, .. }
+        | Stmt::NilAssign { value, .. }
+        | Stmt::DestructLet { value, .. } => check_expr_arities(value, false, shadowed, warnings),
+        Stmt::IndexAssign { index, value, .. } => {
+            check_expr_arities(index, false, shadowed, warnings);
+            check_expr_arities(value, false, shadowed, warnings);
+        }
+        Stmt::Expr(e) | Stmt::Yield(e) | Stmt::Defer(e) | Stmt::Stage { expr: e, .. } => {
+            check_expr_arities(e, false, shadowed, warnings);
+        }
+        Stmt::Return(Some(e)) => check_expr_arities(e, false, shadowed, warnings),
+        Stmt::Assert { condition, message } => {
+            check_expr_arities(condition, false, shadowed, warnings);
+            if let Some(m) = message {
+                check_expr_arities(m, false, shadowed, warnings);
+            }
+        }
+        Stmt::Fn { body, where_clause, .. } => {
+            if let Some(w) = where_clause {
+                check_expr_arities(w, false, shadowed, warnings);
+            }
+            for s in body {
+                check_stmt_arities(s, shadowed, warnings);
+            }
+        }
+        Stmt::Pipeline { body, .. } | Stmt::Impl { methods: body, .. } => {
+            for s in body {
+                check_stmt_arities(s, shadowed, warnings);
+            }
+        }
+        Stmt::For {
+            iter,
+            when_guard,
+            body,
+            else_body,
+            ..
+        } => {
+            check_expr_arities(iter, false, shadowed, warnings);
+            if let Some(g) = when_guard {
+                check_expr_arities(g, false, shadowed, warnings);
+            }
+            for s in body {
+                check_stmt_arities(s, shadowed, warnings);
+            }
+            if let Some(eb) = else_body {
+                for s in eb {
+                    check_stmt_arities(s, shadowed, warnings);
+                }
+            }
+        }
+        Stmt::ParallelFor { iter, body, .. } => {
+            check_expr_arities(iter, false, shadowed, warnings);
+            for s in body {
+                check_stmt_arities(s, shadowed, warnings);
+            }
+        }
+        Stmt::While { condition, body } | Stmt::Unless { condition, body } => {
+            check_expr_arities(condition, false, shadowed, warnings);
+            for s in body {
+                check_stmt_arities(s, shadowed, warnings);
+            }
+        }
+        Stmt::Guard {
+            condition,
+            else_body,
+        } => {
+            check_expr_arities(condition, false, shadowed, warnings);
+            for s in else_body {
+                check_stmt_arities(s, shadowed, warnings);
+            }
+        }
+        Stmt::With { expr, body } => {
+            check_expr_arities(expr, false, shadowed, warnings);
+            for s in body {
+                check_stmt_arities(s, shadowed, warnings);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_expr_arities(
+    expr: &Spanned<Expr>,
+    piped: bool,
+    shadowed: &HashSet<String>,
+    warnings: &mut Vec<SemanticWarning>,
+) {
+    match &expr.node {
+        Expr::Pipe { left, right } | Expr::TapPipe { left, right } => {
+            check_expr_arities(left, false, shadowed, warnings);
+            check_expr_arities(right, true, shadowed, warnings);
+        }
+        Expr::Call { callee, args } => {
+            if let Expr::Ident(name) = &callee.node {
+                let has_dynamic = args.iter().any(|a| a.spread || a.name.is_some());
+                if !has_dynamic && !shadowed.contains(name) {
+                    if let Some(arity) = builtin_arities().get(name) {
+                        let actual = args.len() + usize::from(piped);
+                        if let Some(expected) = arity_mismatch(arity, actual) {
+                            warnings.push(SemanticWarning {
+                                start: callee.span.start,
+                                end: callee.span.end.max(callee.span.start + 1),
+                                message: format!("{name}() expects {expected}, got {actual}"),
+                            });
+                        }
+                    }
+                }
+            } else {
+                check_expr_arities(callee, false, shadowed, warnings);
+            }
+            for arg in args {
+                check_expr_arities(&arg.value, false, shadowed, warnings);
+            }
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Formula(expr)
+        | Expr::Await(expr)
+        | Expr::TypeCast { expr, .. }
+        | Expr::PipeInto { value: expr, .. } => check_expr_arities(expr, false, shadowed, warnings),
+        Expr::Binary { left, right, .. }
+        | Expr::NullCoalesce { left, right }
+        | Expr::In { left, right, .. }
+        | Expr::ThenPipe { left, right, .. } => {
+            check_expr_arities(left, false, shadowed, warnings);
+            check_expr_arities(right, false, shadowed, warnings);
+        }
+        Expr::Field { object, .. } => check_expr_arities(object, false, shadowed, warnings),
+        Expr::Index { object, index } => {
+            check_expr_arities(object, false, shadowed, warnings);
+            check_expr_arities(index, false, shadowed, warnings);
+        }
+        Expr::Slice {
+            object,
+            start,
+            end,
+            step,
+        } => {
+            check_expr_arities(object, false, shadowed, warnings);
+            for opt in [start, end, step].into_iter().flatten() {
+                check_expr_arities(opt, false, shadowed, warnings);
+            }
+        }
+        Expr::Lambda { body, .. } => check_expr_arities(body, false, shadowed, warnings),
+        Expr::Block(stmts) | Expr::DoBlock { body: stmts, .. } => {
+            for s in stmts {
+                check_stmt_arities(s, shadowed, warnings);
+            }
+        }
+        Expr::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            check_expr_arities(condition, false, shadowed, warnings);
+            for s in then_body {
+                check_stmt_arities(s, shadowed, warnings);
+            }
+            if let Some(eb) = else_body {
+                for s in eb {
+                    check_stmt_arities(s, shadowed, warnings);
+                }
+            }
+        }
+        Expr::List(items) | Expr::SetLiteral(items) | Expr::TupleLit(items) => {
+            for e in items {
+                check_expr_arities(e, false, shadowed, warnings);
+            }
+        }
+        Expr::Record(entries) => {
+            for e in entries {
+                match e {
+                    RecordEntry::Field(_, v) | RecordEntry::Spread(v) => {
+                        check_expr_arities(v, false, shadowed, warnings);
+                    }
+                }
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                check_expr_arities(v, false, shadowed, warnings);
+            }
+        }
+        Expr::Match { expr, arms } => {
+            check_expr_arities(expr, false, shadowed, warnings);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    check_expr_arities(g, false, shadowed, warnings);
+                }
+                check_expr_arities(&arm.body, false, shadowed, warnings);
+            }
+        }
+        Expr::TryCatch {
+            body, catch_body, ..
+        } => {
+            for s in body {
+                check_stmt_arities(s, shadowed, warnings);
+            }
+            for s in catch_body {
+                check_stmt_arities(s, shadowed, warnings);
+            }
+        }
+        Expr::StringInterp(parts) => {
+            for p in parts {
+                if let StringPart::Expr(e) | StringPart::Formatted(e, _) = p {
+                    check_expr_arities(e, false, shadowed, warnings);
+                }
+            }
+        }
+        Expr::Range { start, end, .. } => {
+            check_expr_arities(start, false, shadowed, warnings);
+            check_expr_arities(end, false, shadowed, warnings);
+        }
+        Expr::ListComp {
+            expr,
+            iter,
+            condition,
+            ..
+        } => {
+            check_expr_arities(expr, false, shadowed, warnings);
+            check_expr_arities(iter, false, shadowed, warnings);
+            if let Some(c) = condition {
+                check_expr_arities(c, false, shadowed, warnings);
+            }
+        }
+        Expr::MapComp {
+            key,
+            value,
+            iter,
+            condition,
+            ..
+        } => {
+            check_expr_arities(key, false, shadowed, warnings);
+            check_expr_arities(value, false, shadowed, warnings);
+            check_expr_arities(iter, false, shadowed, warnings);
+            if let Some(c) = condition {
+                check_expr_arities(c, false, shadowed, warnings);
+            }
+        }
+        Expr::Ternary {
+            value,
+            condition,
+            else_value,
+        } => {
+            check_expr_arities(value, false, shadowed, warnings);
+            check_expr_arities(condition, false, shadowed, warnings);
+            check_expr_arities(else_value, false, shadowed, warnings);
+        }
+        Expr::ChainedCmp { operands, .. } => {
+            for e in operands {
+                check_expr_arities(e, false, shadowed, warnings);
+            }
+        }
+        Expr::Given { arms, otherwise } => {
+            for (c, v) in arms {
+                check_expr_arities(c, false, shadowed, warnings);
+                check_expr_arities(v, false, shadowed, warnings);
+            }
+            if let Some(o) = otherwise {
+                check_expr_arities(o, false, shadowed, warnings);
+            }
+        }
+        Expr::Retry { count, delay, body } => {
+            check_expr_arities(count, false, shadowed, warnings);
+            if let Some(d) = delay {
+                check_expr_arities(d, false, shadowed, warnings);
+            }
+            for s in body {
+                check_stmt_arities(s, shadowed, warnings);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn arity_mismatch(arity: &Arity, actual: usize) -> Option<String> {
+    match *arity {
+        Arity::Exact(n) if actual != n => Some(format!(
+            "{n} {}",
+            if n == 1 { "argument" } else { "arguments" }
+        )),
+        Arity::Range(min, max) if actual < min || actual > max => {
+            Some(format!("{min}–{max} arguments"))
+        }
+        Arity::AtLeast(min) if actual < min => Some(format!(
+            "at least {min} {}",
+            if min == 1 { "argument" } else { "arguments" }
+        )),
+        _ => None,
+    }
+}
+
 /// Suggest table columns or record keys when typing after `<receiver>.<prefix>`.
 pub fn dot_candidates(source: &str, offset: usize, variables: &[Variable]) -> Vec<Candidate> {
     let offset = offset.min(source.len());
@@ -387,5 +1096,63 @@ mod tests {
 
         // Unknown receiver with no variables still yields nothing.
         assert!(dot_candidates("row.len", 7, &[]).is_empty());
+    }
+
+    #[test]
+    fn semantic_warnings_catch_arity_duplicates_and_unused_locals_with_pipe_awareness() {
+        let src = r#"
+fn helper(x) {
+    let dead = x + 1
+    let _ignored = x + 2
+    x * 2
+}
+fn helper(y) { y }
+let s = dna"ATGC"
+let bad = gc_content()
+let ok_pipe = s |> gc_content()
+"#;
+        let warns = semantic_warnings(src);
+        assert!(
+            warns.iter().any(|w| w.message.contains("unused local variable 'dead'")),
+            "{warns:?}"
+        );
+        assert!(
+            !warns.iter().any(|w| w.message.contains("_ignored")),
+            "{warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| w.message.contains("duplicate definition of 'helper'")),
+            "{warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| w.message.contains("gc_content() expects")),
+            "{warns:?}"
+        );
+        // Piped `s |> gc_content()` provides 1 implicit arg, so only 1 gc_content warning!
+        assert_eq!(
+            warns.iter().filter(|w| w.message.contains("gc_content()")).count(),
+            1,
+            "{warns:?}"
+        );
+    }
+
+    #[test]
+    fn cross_file_definition_finds_symbols_in_imported_workspace_files() {
+        let dir = std::env::temp_dir().join(format!("biolang-lsp-xref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let lib_file = dir.join("utils.bl");
+        std::fs::write(&lib_file, "fn normalize_counts(tbl) { tbl }\n").unwrap();
+        let main_file = dir.join("main.bl");
+        let main_src = "import \"utils.bl\"\nnormalize_counts(data)\n";
+        std::fs::write(&main_file, main_src).unwrap();
+
+        let found = find_workspace_definition(&dir, Some(&main_file), main_src, "normalize_counts")
+            .expect("should resolve cross-file definition");
+        assert_eq!(found.path, lib_file);
+        assert_eq!(&"fn normalize_counts(tbl) { tbl }\n"[found.name_range], "normalize_counts");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

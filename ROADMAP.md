@@ -96,8 +96,12 @@ modes.
   live `Table` columns, `Record` fields, and `|row| row.` pipe lambdas), inline
   **Hover Documentation** (mouse hover or `Ctrl+K` showing builtin signatures,
   live session variables with column lists, and local `#` doc-comments),
-  **Go-to-Definition** (`F12` or `Ctrl+Click` / `Cmd+Click`), and live syntax
-  error underlines via `bl-language`.
+  **Go-to-Definition** (`F12` or `Ctrl+Click` / `Cmd+Click`, both same-file and
+  cross-file across imported/workspace `.bl` files), **`@` Symbol Picker**
+  (`Edit > Go to Symbol…` or `@` in the Command Palette for functions, pipelines,
+  and notebook headings), live syntax errors via `bl-language`, and AST
+  **Semantic Warnings** (pipe-aware builtin arity mismatches, duplicate
+  top-level definitions, and unused function locals).
 - **Project-scoped workspace memory**: each opened project folder remembers its
   own open tabs, active tab, layout mode (`Workbench` / `Analysis` / `Focus`),
   Pipe X-Ray preference, and project-scoped REPL command history across
@@ -105,9 +109,7 @@ modes.
 
 ## Next: everyday features
 
-1. Semantic warnings beyond syntax errors (unused variables, type/arity
-   checks) once `bl-lsp`'s analysis exposes a library crate.
-2. Downloadable packs: an index hosted on lang.bio, a local cache folder, and
+1. Downloadable packs: an index hosted on lang.bio, a local cache folder, and
    an Available / Installed list in the Examples tab, with the same fetch in
    the CLI. The small built-in examples stay so the tab works offline. This is
    for content that cannot or should not be embedded (the Rosalind packs are
