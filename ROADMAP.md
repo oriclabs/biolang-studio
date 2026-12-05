@@ -36,6 +36,12 @@ modes.
   `# @hide-output`), `Run Cell` / `Run All` (`F5`) / `Ctrl+Enter` cell stepping,
   inline stdout/warnings/tables/plots, cell add/move/delete, save back to `.bln`,
   and one-click `Export .bl`.
+- Contextual Script Editor toolbar directly above the code (`▶ Run F5`,
+  `▶ Step Ctrl+Enter`, `Format`, `Save`), keeping Run controls beside the code
+  you are editing instead of the far window corner.
+- Left-sidebar **Git** tab (`Files | Examples | Help | Git`): branch name,
+  staged/unstaged/untracked status, stage/unstage/stage-all, colored inline
+  unified diff preview, jump-to-file, and commit.
 - Native multi-track Genome Browser (`View > Genome Browser` or `Genome Track`
   from any BED, GFF, VCF, SAM, BAM, or bigWig tab): pan/zoom across genomic
   regions, uses `bl-bio` indexed readers (`.bai`/`.csi`, `.tbi`, bigWig R-tree)
@@ -79,7 +85,7 @@ modes.
 
 ## Later
 
-- Embedded terminal, Git, remote runs: still in the Tauri workbench today.
+- Embedded terminal and remote runs: still in the Tauri workbench today.
 - 3D structure viewing. The Tauri workbench uses NGL, a web library, and there
   is no native equivalent ready to use, so structures stay there for now.
 - Linked selection between the grid and plots.

@@ -147,6 +147,10 @@ pub struct Studio {
     workspace: Option<PathBuf>,
     expanded: HashSet<PathBuf>,
     entries: Vec<Entry>,
+    git_status: crate::git_panel::GitStatus,
+    git_selected: Option<(String, bool)>,
+    git_diff: String,
+    git_commit_input: Entity<InputState>,
 
     /// The tabs in the centre, and which one is showing.
     docs: Vec<Doc>,
@@ -224,6 +228,7 @@ enum SidebarTab {
     Files,
     Examples,
     Help,
+    Git,
 }
 
 /// The tabs of the top-right inspector pane.
@@ -235,13 +240,14 @@ enum InspectorTab {
 
 impl SidebarTab {
     /// In display order; a tab's position here is its index in the tab bar.
-    const ALL: [Self; 3] = [Self::Files, Self::Examples, Self::Help];
+    const ALL: [Self; 4] = [Self::Files, Self::Examples, Self::Help, Self::Git];
 
     fn label(self) -> &'static str {
         match self {
             Self::Files => "Files",
             Self::Examples => "Examples",
             Self::Help => "Help",
+            Self::Git => "Git",
         }
     }
 
@@ -251,6 +257,7 @@ impl SidebarTab {
             Self::Files => "files",
             Self::Examples => "examples",
             Self::Help => "help",
+            Self::Git => "git",
         }
     }
 
@@ -412,6 +419,8 @@ impl Studio {
 
         let help_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search builtins"));
+        let git_commit_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Commit message"));
 
         let (session, mut events) = Session::start();
         // Events are taken in batches so a script that prints in a tight loop
@@ -460,6 +469,10 @@ impl Studio {
             workspace: None,
             expanded: HashSet::new(),
             entries: Vec::new(),
+            git_status: crate::git_panel::GitStatus::default(),
+            git_selected: None,
+            git_diff: String::new(),
+            git_commit_input,
             docs: Vec::new(),
             active: 0,
             next_doc: 0,
@@ -936,6 +949,9 @@ impl Studio {
         }
         self.expanded.clear();
         self.entries = files::list(&root, &self.expanded);
+        self.git_status = crate::git_panel::status(&root);
+        self.git_selected = None;
+        self.git_diff.clear();
         self.workspace = Some(root);
         self.persist_workspace();
         cx.notify();
@@ -944,7 +960,83 @@ impl Studio {
     fn refresh_entries(&mut self) {
         if let Some(root) = &self.workspace {
             self.entries = files::list(root, &self.expanded);
+            self.git_status = crate::git_panel::status(root);
+            if let Some((path, staged)) = &self.git_selected {
+                self.git_diff = crate::git_panel::diff(root, path, *staged);
+            }
         }
+    }
+
+    fn git_refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(root) = &self.workspace {
+            self.git_status = crate::git_panel::status(root);
+            if let Some((path, staged)) = &self.git_selected {
+                self.git_diff = crate::git_panel::diff(root, path, *staged);
+            }
+        } else {
+            self.git_status = crate::git_panel::GitStatus::default();
+            self.git_diff.clear();
+        }
+        cx.notify();
+    }
+
+    fn git_select(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
+        if let Some(root) = &self.workspace {
+            self.git_diff = crate::git_panel::diff(root, &path, staged);
+        }
+        self.git_selected = Some((path, staged));
+        cx.notify();
+    }
+
+    fn git_toggle_stage(&mut self, path: &str, currently_staged: bool, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let result = if currently_staged {
+            crate::git_panel::unstage(&root, path)
+        } else {
+            crate::git_panel::stage(&root, path)
+        };
+        match result {
+            Ok(()) => {
+                self.status = format!(
+                    "{} {path}",
+                    if currently_staged { "Unstaged" } else { "Staged" }
+                )
+                .into();
+            }
+            Err(error) => self.status = format!("Git: {error}").into(),
+        }
+        self.git_refresh(cx);
+    }
+
+    fn git_stage_all(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        match crate::git_panel::stage_all(&root) {
+            Ok(()) => self.status = "Staged all changes".into(),
+            Err(error) => self.status = format!("Git: {error}").into(),
+        }
+        self.git_refresh(cx);
+    }
+
+    fn git_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let message = self.git_commit_input.read(cx).value().to_string();
+        match crate::git_panel::commit(&root, &message) {
+            Ok(_) => {
+                self.git_commit_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.git_selected = None;
+                self.git_diff.clear();
+                self.status = "Committed changes".into();
+            }
+            Err(error) => self.status = format!("Git commit: {error}").into(),
+        }
+        self.git_refresh(cx);
     }
 
     fn click_entry(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
@@ -2402,7 +2494,7 @@ impl Studio {
             .unwrap_or_default();
 
         h_flex()
-            .h(px(40.))
+            .h(px(36.))
             .px_3()
             .gap_2()
             .items_center()
@@ -2424,22 +2516,16 @@ impl Studio {
                         this.toggle_pipe_trace(&TogglePipeTrace, window, cx)
                     })),
             )
-            .child(if self.running {
-                Button::new("stop")
-                    .small()
-                    .danger()
-                    .label("Stop  Shift+F5")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.stop_run(&StopRun, window, cx)),
-                    )
-            } else {
-                Button::new("run")
-                    .small()
-                    .primary()
-                    .label("Run  F5")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.run_script(&RunScript, window, cx)),
-                    )
+            .when(self.running, |bar| {
+                bar.child(
+                    Button::new("stop")
+                        .small()
+                        .danger()
+                        .label("■ Stop  Shift+F5")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.stop_run(&StopRun, window, cx)
+                        })),
+                )
             })
     }
 
@@ -2448,6 +2534,7 @@ impl Studio {
             SidebarTab::Files => self.render_files(cx).into_any_element(),
             SidebarTab::Examples => self.render_examples(cx).into_any_element(),
             SidebarTab::Help => self.render_help(cx).into_any_element(),
+            SidebarTab::Git => self.render_git(cx).into_any_element(),
         };
         v_flex()
             .size_full()
@@ -2457,6 +2544,9 @@ impl Studio {
                     .selected_index(self.sidebar as usize)
                     .on_click(cx.listener(|this, index: &usize, _, cx| {
                         this.sidebar = SidebarTab::ALL[(*index).min(SidebarTab::ALL.len() - 1)];
+                        if this.sidebar == SidebarTab::Git {
+                            this.git_refresh(cx);
+                        }
                         crate::settings::save_sidebar(this.sidebar.word());
                         cx.notify();
                     }))
@@ -2467,6 +2557,222 @@ impl Studio {
                     ),
             )
             .child(div().flex_1().min_h_0().child(body))
+    }
+
+    fn render_git(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let danger = theme.danger;
+        let warning = theme.warning;
+        let border = theme.border;
+        let hover_bg = theme.list_hover;
+        let active_bg = theme.list_active;
+        let mono = theme.mono_font_family.clone();
+
+        if !self.git_status.is_repo {
+            return v_flex()
+                .size_full()
+                .child(panel_heading("Git", cx))
+                .child(
+                    div()
+                        .p_3()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("Open a Git-backed folder to inspect status, diffs, and commits."),
+                )
+                .into_any_element();
+        }
+
+        let branch = if self.git_status.branch.is_empty() {
+            "detached".to_string()
+        } else {
+            self.git_status.branch.clone()
+        };
+        let count = self.git_status.entries.len();
+        let workspace = self.workspace.clone();
+
+        let entry_rows: Vec<_> = self
+            .git_status
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let rel_path = entry.path.clone();
+                let staged = entry.is_staged();
+                let is_selected = self
+                    .git_selected
+                    .as_ref()
+                    .is_some_and(|(p, s)| p == &rel_path && *s == staged);
+                let badge = entry.badge();
+                let badge_color = if entry.is_untracked() {
+                    muted
+                } else if staged {
+                    primary
+                } else {
+                    warning
+                };
+                let open_path = workspace.as_ref().map(|root| root.join(&rel_path));
+                let rel_for_select = rel_path.clone();
+                let rel_for_stage = rel_path.clone();
+
+                h_flex()
+                    .id(("git-file", index))
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .items_center()
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(is_selected, |row| row.bg(active_bg))
+                    .hover(move |row| row.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.git_select(rel_for_select.clone(), staged, cx)
+                    }))
+                    .child(
+                        div()
+                            .w(px(18.))
+                            .flex_none()
+                            .font_family(mono.clone())
+                            .text_color(badge_color)
+                            .child(badge),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .child(rel_path),
+                    )
+                    .when_some(open_path, |row, full_path| {
+                        row.child(
+                            Button::new(("git-open", index))
+                                .small()
+                                .ghost()
+                                .label("↗")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_path(&full_path, false, window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(("git-stage", index))
+                            .small()
+                            .ghost()
+                            .label(if staged { "−" } else { "+" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.git_toggle_stage(&rel_for_stage, staged, cx);
+                            })),
+                    )
+            })
+            .collect();
+
+        let diff_lines: Vec<_> = self
+            .git_diff
+            .lines()
+            .map(|line| {
+                let color = if line.starts_with('+') && !line.starts_with("+++") {
+                    primary
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    danger
+                } else if line.starts_with("@@") {
+                    warning
+                } else {
+                    muted
+                };
+                div().text_color(color).child(line.to_string())
+            })
+            .collect();
+
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .child(format!("{branch} ({count})")),
+                    )
+                    .child(
+                        Button::new("git-stage-all")
+                            .small()
+                            .ghost()
+                            .label("+All")
+                            .on_click(cx.listener(|this, _, _, cx| this.git_stage_all(cx))),
+                    )
+                    .child(
+                        Button::new("git-refresh")
+                            .small()
+                            .ghost()
+                            .label("↻")
+                            .on_click(cx.listener(|this, _, _, cx| this.git_refresh(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("git-files")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .when(entry_rows.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .p_3()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Working tree clean."),
+                        )
+                    })
+                    .children(entry_rows),
+            )
+            .when(!diff_lines.is_empty(), |panel| {
+                panel.child(
+                    div()
+                        .id("git-diff")
+                        .h(px(180.))
+                        .flex_none()
+                        .overflow_y_scroll()
+                        .border_t_1()
+                        .border_color(border)
+                        .px_2()
+                        .py_1()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .children(diff_lines),
+                )
+            })
+            .child(
+                v_flex()
+                    .p_2()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(Input::new(&self.git_commit_input).small())
+                    .child(
+                        Button::new("git-commit-btn")
+                            .small()
+                            .primary()
+                            .label("Commit")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.git_commit(window, cx)
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_files(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2701,10 +3007,81 @@ impl Studio {
                 .child("Nothing is open. Ctrl+N starts a script; Ctrl+O opens a file.")
                 .into_any_element(),
             Some(doc) => match &doc.kind {
-                DocKind::Script { editor, .. } => Editor::new(editor)
-                    .h_full()
-                    .bordered(false)
-                    .into_any_element(),
+                DocKind::Script { editor, dirty, .. } => {
+                    let is_dirty = *dirty;
+                    let running = self.running;
+                    let is_bl = doc.path.as_deref().is_none_or(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("bl"))
+                    });
+                    v_flex()
+                        .size_full()
+                        .child(
+                            h_flex()
+                                .px_3()
+                                .py_1()
+                                .gap_1()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(if running {
+                                    Button::new("editor-stop")
+                                        .small()
+                                        .danger()
+                                        .label("■ Stop  Shift+F5")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.stop_run(&StopRun, window, cx)
+                                        }))
+                                } else {
+                                    Button::new("editor-run")
+                                        .small()
+                                        .primary()
+                                        .label("▶ Run  F5")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run_script(&RunScript, window, cx)
+                                        }))
+                                })
+                                .child(
+                                    Button::new("editor-step")
+                                        .small()
+                                        .ghost()
+                                        .label("▶ Step  Ctrl+Enter")
+                                        .disabled(running)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run_selection(&RunSelection, window, cx)
+                                        })),
+                                )
+                                .child(div().flex_1())
+                                .when(is_bl, |bar| {
+                                    bar.child(
+                                        Button::new("editor-format")
+                                            .small()
+                                            .ghost()
+                                            .label("Format")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.format_document(&FormatDocument, window, cx)
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("editor-save")
+                                        .small()
+                                        .ghost()
+                                        .label(if is_dirty { "Save •" } else { "Save" })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_file(&SaveFile, window, cx)
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .child(Editor::new(editor).h_full().bordered(false)),
+                        )
+                        .into_any_element()
+                }
                 DocKind::Notebook(nb) => self
                     .render_notebook(doc.id, doc.path.clone(), nb, cx)
                     .into_any_element(),
