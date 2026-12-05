@@ -56,6 +56,7 @@ when no CLI paths are given.
 - `src/viewer.rs`, `src/table.rs`, `src/table_stats.rs`: reading tabular, sequence, alignment, and signal files (CSV/TSV, BED, GFF/GTF, VCF, FASTA, FASTQ, SAM, BAM, bigWig, plus `.gz`/`.bgz`), structured/genomic table filtering, live column statistics with sparkline histograms, and one-click Quick-Plot SVG histograms/bar charts.
 - `src/bin/biolang_view.rs`: standalone lightweight `biolang-view` file inspector binary.
 - `src/palette.rs`: Command Palette (`Ctrl+Shift+P`) and Quick File Open ranking.
+- `src/api_client.rs`: interactive Bio API Client & Raw HTTP builder (`View > Bio API Client`) covering Ensembl, NCBI, UniProt, ClinVar, gnomAD, GTEx, KEGG, Reactome, GO, STRING, Open Targets, cBioPortal, PDB, GEO, UCSC, BioContainers, nf-core, and raw `http_get`/`http_post`.
 - `src/run_history.rs`: session Run History & Provenance log (duration, status, replay, copy, and reproducible `session_log.bl` export).
 - `src/search.rs`: fast recursive Find-in-Files workspace search.
 - `src/terminal.rs`: interactive workspace shell terminal tab (streaming stdout/stderr, `cd` tracking, process kill, command history).

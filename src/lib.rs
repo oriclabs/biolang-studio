@@ -1,6 +1,7 @@
 //! Shared modules for `biolang-studio` and the standalone `biolang-view`
 //! file inspector binary.
 
+pub mod api_client;
 pub mod app;
 pub mod complete;
 pub mod files;

@@ -42,6 +42,12 @@ modes.
 - Left-sidebar **Git** tab (`Files | Examples | Help | Git`): branch name,
   staged/unstaged/untracked status, stage/unstage/stage-all, colored inline
   unified diff preview, jump-to-file, and commit.
+- **Bio API Client** (`View > Bio API Client` or Command Palette): interactive
+  query builder for BioLang's bioinformatics databases (Ensembl, NCBI, UniProt,
+  ClinVar, gnomAD, GTEx, KEGG, Reactome, GO, STRING, Open Targets, cBioPortal,
+  PDB, GEO, UCSC, BioContainers, nf-core) plus a Raw HTTP (`GET`/`POST`) tab
+  with live BioLang code generation, one-click `Run in Session`, `Open as
+  Script`, `Copy Code`, and API cache status / `Clear Cache`.
 - **Command Palette & Quick Open** (`Ctrl+Shift+P` / `Commands…`): search and
   run any action, switch open tabs, or open workspace files from the keyboard.
 - **Restart Session** (`Run > Restart Session`) for a clean reproducible slate,
