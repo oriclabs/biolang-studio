@@ -53,6 +53,7 @@ when no CLI paths are given.
 - `src/select.rs`: what Ctrl+Enter runs.
 - `src/viewer.rs`, `src/table.rs`, `src/table_stats.rs`: reading tabular, sequence, alignment, and signal files (CSV/TSV, BED, GFF/GTF, VCF, FASTA, FASTQ, SAM, BAM, bigWig, plus `.gz`/`.bgz`), structured/genomic table filtering, and live column statistics with sparkline histograms.
 - `src/bin/biolang_view.rs`: standalone lightweight `biolang-view` file inspector binary.
+- `src/terminal.rs`: interactive workspace shell terminal tab (streaming stdout/stderr, `cd` tracking, process kill, command history).
 - `src/git_panel.rs`: Git sidebar tab (branch, status, stage/unstage, inline unified diff preview, commit).
 - `src/genome.rs`: native multi-track Genome Region Track Viewer (BED, GFF, VCF, SAM, BAM, bigWig via `bl-bio` indexed readers + unindexed fallback).
 - `src/notebook.rs`: BioLang literate notebook (`.bln` / `.bl.md`) parser, serializer, and `.bl` script exporter.
@@ -65,5 +66,6 @@ when no CLI paths are given.
 
 ## Not here yet
 
-See `ROADMAP.md`. In short: embedded terminal and remote runs. Stopping a run
-works between statements and calls, so one long-running builtin finishes first.
+See `ROADMAP.md`. In short: remote runs and 3D structure viewing. Stopping a
+run works between statements and calls, so one long-running builtin finishes
+first.

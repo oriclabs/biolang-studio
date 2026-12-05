@@ -52,6 +52,8 @@ gpui_kit::actions!(
         OpenGenomeBrowser,
         HistoryPrevious,
         HistoryNext,
+        TermHistoryPrevious,
+        TermHistoryNext,
         ThemeLight,
         ThemeDark,
         ThemeSystem,
@@ -167,6 +169,14 @@ pub struct Studio {
     /// One selection across every console line, so a drag can span lines.
     console_selection: gpui_kit::base::TextSelectionHandle,
     history: crate::history::History,
+    bottom_tab: BottomTab,
+    terminal: crate::terminal::Terminal,
+    term_input: Entity<InputState>,
+    term_lines: Vec<ConsoleLine>,
+    term_scroll: ScrollHandle,
+    term_cwd: PathBuf,
+    term_running: bool,
+    term_history: crate::history::History,
 
     variables: Vec<Variable>,
     /// The same variables as (name, description), shared with the editors'
@@ -204,6 +214,7 @@ pub struct Studio {
     focus_editor: bool,
 
     _pump: Task<()>,
+    _term_pump: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -236,6 +247,13 @@ enum SidebarTab {
 enum InspectorTab {
     Variables,
     PipeXRay,
+}
+
+/// The tabs of the bottom console/terminal pane.
+#[derive(Clone, Copy, PartialEq)]
+enum BottomTab {
+    Console,
+    Terminal,
 }
 
 impl SidebarTab {
@@ -344,10 +362,18 @@ impl NbCell {
     }
 }
 
+#[derive(Clone)]
+struct InspectedFeature {
+    title: String,
+    detail: String,
+    region: crate::genome::Region,
+}
+
 struct GenomeState {
     region: crate::genome::Region,
     region_input: Entity<InputState>,
     tracks: Vec<crate::genome::TrackData>,
+    selected: Option<InspectedFeature>,
     _submit: Subscription,
 }
 
@@ -421,6 +447,9 @@ impl Studio {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search builtins"));
         let git_commit_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Commit message"));
+        let term_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Run shell command (samtools, bl, git, ...)")
+        });
 
         let (session, mut events) = Session::start();
         // Events are taken in batches so a script that prints in a tight loop
@@ -440,6 +469,22 @@ impl Studio {
             }
         });
 
+        let (terminal, mut term_events) = crate::terminal::Terminal::start();
+        let term_pump = cx.spawn(async move |this, cx| {
+            let mut batches = (&mut term_events).ready_chunks(256);
+            while let Some(batch) = batches.next().await {
+                let alive = this.update(cx, |this, cx| {
+                    for event in batch {
+                        this.on_term_event(event, cx);
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+
         let subscriptions = vec![
             // Typing in the help search changes which builtins are listed.
             cx.subscribe_in(&help_search, window, |_, _, event: &InputEvent, _, cx| {
@@ -450,6 +495,11 @@ impl Studio {
             cx.subscribe_in(&repl, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.run_repl(window, cx);
+                }
+            }),
+            cx.subscribe_in(&term_input, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.run_terminal(window, cx);
                 }
             }),
         ];
@@ -482,6 +532,14 @@ impl Studio {
             console_dropped: 0,
             console_selection: gpui_kit::base::TextSelectionHandle::new("", cx),
             history: crate::history::History::load(),
+            bottom_tab: BottomTab::Console,
+            terminal,
+            term_input,
+            term_lines: Vec::new(),
+            term_scroll: ScrollHandle::new(),
+            term_cwd: std::env::current_dir().unwrap_or_default(),
+            term_running: false,
+            term_history: crate::history::History::default(),
             variables: Vec::new(),
             known_variables: Default::default(),
             inspector: InspectorTab::Variables,
@@ -500,6 +558,7 @@ impl Studio {
             focus_editor: true,
             status: "Ready".into(),
             _pump: pump,
+            _term_pump: term_pump,
             _subscriptions: subscriptions,
         };
 
@@ -884,6 +943,110 @@ impl Studio {
         }
     }
 
+    // ---- terminal --------------------------------------------------------
+
+    fn run_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.term_running {
+            return;
+        }
+        let command = self.term_input.read(cx).value().to_string();
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.term_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.term_history.push(trimmed);
+        if trimmed.eq_ignore_ascii_case("clear") || trimmed.eq_ignore_ascii_case("cls") {
+            self.term_lines.clear();
+            cx.notify();
+            return;
+        }
+        self.push_term_line(&format!("$ {trimmed}"), LineKind::Input);
+        self.term_running = true;
+        self.terminal.run(trimmed.to_string(), self.term_cwd.clone());
+        cx.notify();
+    }
+
+    fn on_term_event(&mut self, event: crate::terminal::TermEvent, _cx: &mut Context<Self>) {
+        use crate::terminal::TermEvent;
+        match event {
+            TermEvent::Started { .. } => {}
+            TermEvent::Stdout(text) => {
+                for line in text.lines() {
+                    self.push_term_line(line, LineKind::Output);
+                }
+            }
+            TermEvent::Stderr(text) => {
+                for line in text.lines() {
+                    self.push_term_line(line, LineKind::Error);
+                }
+            }
+            TermEvent::CwdChanged(dir) => {
+                self.term_cwd = dir.clone();
+                self.push_term_line(&format!("── {}", dir.display()), LineKind::Note);
+            }
+            TermEvent::Finished {
+                exit_code,
+                killed,
+                elapsed,
+            } => {
+                self.term_running = false;
+                let ms = elapsed.as_secs_f64() * 1000.0;
+                let took = if ms < 1000.0 {
+                    format!("{ms:.0} ms")
+                } else {
+                    format!("{:.2} s", ms / 1000.0)
+                };
+                if killed {
+                    self.push_term_line(&format!("── killed after {took}"), LineKind::Warning);
+                } else if let Some(code) = exit_code.filter(|&c| c != 0) {
+                    self.push_term_line(
+                        &format!("── exit {code} ({took})"),
+                        LineKind::Error,
+                    );
+                }
+            }
+        }
+    }
+
+    fn push_term_line(&mut self, text: &str, kind: LineKind) {
+        self.term_lines.push(ConsoleLine {
+            text: text.to_string().into(),
+            kind,
+        });
+        if self.term_lines.len() > MAX_CONSOLE_LINES {
+            let excess = self.term_lines.len() - MAX_CONSOLE_LINES;
+            self.term_lines.drain(..excess);
+        }
+        self.term_scroll.scroll_to_bottom();
+    }
+
+    fn term_history_previous(
+        &mut self,
+        _: &TermHistoryPrevious,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.term_input.read(cx).value().to_string();
+        if let Some(entry) = self.term_history.previous(&current).map(str::to_string) {
+            self.term_input
+                .update(cx, |input, cx| input.set_value(entry, window, cx));
+        }
+    }
+
+    fn term_history_next(
+        &mut self,
+        _: &TermHistoryNext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entry) = self.term_history.next().map(str::to_string) {
+            self.term_input
+                .update(cx, |input, cx| input.set_value(entry, window, cx));
+        }
+    }
+
     fn start(
         &mut self,
         source: String,
@@ -952,6 +1115,7 @@ impl Studio {
         self.git_status = crate::git_panel::status(&root);
         self.git_selected = None;
         self.git_diff.clear();
+        self.term_cwd = root.clone();
         self.workspace = Some(root);
         self.persist_workspace();
         cx.notify();
@@ -1283,6 +1447,7 @@ impl Studio {
                 region,
                 region_input,
                 tracks,
+                selected: None,
                 _submit: submit,
             }),
         );
@@ -3666,14 +3831,43 @@ impl Studio {
                     TrackContent::Intervals { features, lanes } => {
                         let lane_h = 18.0f32;
                         let height = (*lanes as f32) * lane_h + 8.0;
+                        let chrom = region.chrom.clone();
+                        let track_name = track.name.clone();
                         let items: Vec<_> = features
                             .iter()
-                            .map(|feat| {
+                            .enumerate()
+                            .map(|(feat_ix, feat)| {
                                 let (left, width) = region.project(feat.start, feat.end);
                                 let top = feat.lane as f32 * lane_h + 4.0;
                                 let color = if feat.reverse_strand { warning } else { primary };
                                 let show_label = width >= 0.06 && !feat.label.is_empty();
+                                let span_bp = feat.end.saturating_sub(feat.start) + 1;
+                                let strand = if feat.reverse_strand { "-" } else { "+" };
+                                let label = if feat.label.is_empty() {
+                                    track_name.clone()
+                                } else {
+                                    feat.label.clone()
+                                };
+                                let pad = (span_bp / 2).max(100);
+                                let inspected = InspectedFeature {
+                                    title: format!("{label} ({})", track.format.label()),
+                                    detail: format!(
+                                        "{chrom}:{}-{} · {} bp · strand {strand}",
+                                        group_thousands(feat.start as usize),
+                                        group_thousands(feat.end as usize),
+                                        group_thousands(span_bp as usize),
+                                    ),
+                                    region: crate::genome::Region::new(
+                                        chrom.clone(),
+                                        feat.start.saturating_sub(pad).max(1),
+                                        feat.end.saturating_add(pad),
+                                    ),
+                                };
                                 div()
+                                    .id((
+                                        "gfeat",
+                                        doc_id * 1_000_000 + track_index * 10_000 + feat_ix,
+                                    ))
                                     .absolute()
                                     .left(gpui_kit::relative(left))
                                     .w(gpui_kit::relative(width))
@@ -3681,6 +3875,16 @@ impl Studio {
                                     .h(px(14.))
                                     .rounded_sm()
                                     .bg(color.opacity(0.85))
+                                    .cursor_pointer()
+                                    .hover(move |el| el.bg(color))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(idx) = this.doc_index(doc_id) {
+                                            if let DocKind::Genome(g) = &mut this.docs[idx].kind {
+                                                g.selected = Some(inspected.clone());
+                                                cx.notify();
+                                            }
+                                        }
+                                    }))
                                     .overflow_hidden()
                                     .px_1()
                                     .text_xs()
@@ -3698,33 +3902,90 @@ impl Studio {
                             .into_any_element()
                     }
                     TrackContent::Variants { variants } => {
+                        let chrom = region.chrom.clone();
                         let markers: Vec<_> = variants
                             .iter()
-                            .map(|v| {
+                            .enumerate()
+                            .map(|(var_ix, v)| {
                                 let (left, _) = region.project(v.pos, v.pos);
                                 let color = if v.passed { primary } else { warning };
+                                let inspected = InspectedFeature {
+                                    title: format!("Variant {}>{}", v.ref_allele, v.alt_allele),
+                                    detail: format!(
+                                        "{chrom}:{} · QUAL {} · {}",
+                                        group_thousands(v.pos as usize),
+                                        if v.qual.is_empty() { "." } else { &v.qual },
+                                        if v.passed { "PASS" } else { "filtered" }
+                                    ),
+                                    region: crate::genome::Region::new(
+                                        chrom.clone(),
+                                        v.pos.saturating_sub(250).max(1),
+                                        v.pos.saturating_add(250),
+                                    ),
+                                };
                                 div()
+                                    .id((
+                                        "gvar",
+                                        doc_id * 1_000_000 + track_index * 10_000 + var_ix,
+                                    ))
                                     .absolute()
                                     .left(gpui_kit::relative(left))
                                     .top(px(4.))
                                     .bottom(px(4.))
-                                    .w(px(3.))
+                                    .w(px(5.))
                                     .rounded_sm()
                                     .bg(color)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(idx) = this.doc_index(doc_id) {
+                                            if let DocKind::Genome(g) = &mut this.docs[idx].kind {
+                                                g.selected = Some(inspected.clone());
+                                                cx.notify();
+                                            }
+                                        }
+                                    }))
                             })
                             .collect();
                         let summary_pills: Vec<_> = variants
                             .iter()
                             .take(6)
-                            .map(|v| {
+                            .enumerate()
+                            .map(|(pill_ix, v)| {
                                 let color = if v.passed { muted } else { warning };
+                                let inspected = InspectedFeature {
+                                    title: format!("Variant {}>{}", v.ref_allele, v.alt_allele),
+                                    detail: format!(
+                                        "{chrom}:{} · QUAL {} · {}",
+                                        group_thousands(v.pos as usize),
+                                        if v.qual.is_empty() { "." } else { &v.qual },
+                                        if v.passed { "PASS" } else { "filtered" }
+                                    ),
+                                    region: crate::genome::Region::new(
+                                        chrom.clone(),
+                                        v.pos.saturating_sub(250).max(1),
+                                        v.pos.saturating_add(250),
+                                    ),
+                                };
                                 div()
+                                    .id((
+                                        "gvar-pill",
+                                        doc_id * 1_000_000 + track_index * 10_000 + pill_ix,
+                                    ))
                                     .px_1()
                                     .rounded_sm()
                                     .bg(muted_bg)
+                                    .cursor_pointer()
                                     .font_family(mono.clone())
                                     .text_xs()
                                     .text_color(color)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(idx) = this.doc_index(doc_id) {
+                                            if let DocKind::Genome(g) = &mut this.docs[idx].kind {
+                                                g.selected = Some(inspected.clone());
+                                                cx.notify();
+                                            }
+                                        }
+                                    }))
                                     .child(format!(
                                         "{} {}>{}",
                                         group_thousands(v.pos as usize),
@@ -3781,13 +4042,36 @@ impl Studio {
                             .collect();
                         let lane_h = 10.0f32;
                         let pileup_h = (*lanes as f32) * lane_h + 6.0;
+                        let chrom = region.chrom.clone();
                         let read_els: Vec<_> = reads
                             .iter()
-                            .map(|read| {
+                            .enumerate()
+                            .map(|(read_ix, read)| {
                                 let (left, width) = region.project(read.start, read.end);
                                 let top = read.lane as f32 * lane_h + 3.0;
                                 let color = if read.reverse_strand { warning } else { primary };
+                                let span_bp = read.end.saturating_sub(read.start) + 1;
+                                let strand = if read.reverse_strand { "reverse" } else { "forward" };
+                                let inspected = InspectedFeature {
+                                    title: format!("Read {}", read.qname),
+                                    detail: format!(
+                                        "{chrom}:{}-{} · {} bp · MAPQ {} · {strand}",
+                                        group_thousands(read.start as usize),
+                                        group_thousands(read.end as usize),
+                                        group_thousands(span_bp as usize),
+                                        read.mapq,
+                                    ),
+                                    region: crate::genome::Region::new(
+                                        chrom.clone(),
+                                        read.start.saturating_sub(200).max(1),
+                                        read.end.saturating_add(200),
+                                    ),
+                                };
                                 div()
+                                    .id((
+                                        "gread",
+                                        doc_id * 1_000_000 + track_index * 10_000 + read_ix,
+                                    ))
                                     .absolute()
                                     .left(gpui_kit::relative(left))
                                     .w(gpui_kit::relative(width))
@@ -3795,6 +4079,16 @@ impl Studio {
                                     .h(px(7.))
                                     .rounded_sm()
                                     .bg(color.opacity(0.8))
+                                    .cursor_pointer()
+                                    .hover(move |el| el.bg(color))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(idx) = this.doc_index(doc_id) {
+                                            if let DocKind::Genome(g) = &mut this.docs[idx].kind {
+                                                g.selected = Some(inspected.clone());
+                                                cx.notify();
+                                            }
+                                        }
+                                    }))
                             })
                             .collect();
                         v_flex()
@@ -4077,6 +4371,186 @@ impl Studio {
                             .children(track_cards),
                     ),
             )
+            .when_some(genome.selected.clone(), |panel, info| {
+                let target_region = info.region.clone();
+                panel.child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .border_t_1()
+                        .border_color(border)
+                        .bg(title_bg)
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(info.title),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_color(muted)
+                                .child(info.detail),
+                        )
+                        .child(
+                            Button::new(("gb-zoom-feat", doc_id))
+                                .small()
+                                .ghost()
+                                .label("Zoom to Feature")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.genome_go(doc_id, target_region.clone(), window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("gb-clear-sel", doc_id))
+                                .small()
+                                .ghost()
+                                .label("×")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(idx) = this.doc_index(doc_id) {
+                                        if let DocKind::Genome(g) = &mut this.docs[idx].kind {
+                                            g.selected = None;
+                                            cx.notify();
+                                        }
+                                    }
+                                })),
+                        ),
+                )
+            })
+    }
+
+    fn render_bottom_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = match self.bottom_tab {
+            BottomTab::Console => 0,
+            BottomTab::Terminal => 1,
+        };
+        let term_label = if self.term_running {
+            "Terminal •"
+        } else {
+            "Terminal"
+        };
+        let body = match self.bottom_tab {
+            BottomTab::Console => self.render_console(cx).into_any_element(),
+            BottomTab::Terminal => self.render_terminal(cx).into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .child(
+                TabBar::new("bottom-tabs")
+                    .selected_index(selected)
+                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                        this.bottom_tab = match *index {
+                            1 => BottomTab::Terminal,
+                            _ => BottomTab::Console,
+                        };
+                        cx.notify();
+                    }))
+                    .child(Tab::new().label("Console"))
+                    .child(Tab::new().label(term_label)),
+            )
+            .child(div().flex_1().min_h_0().child(body))
+    }
+
+    fn render_terminal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (output, input, warning, error, note) = (
+            theme.foreground,
+            theme.primary,
+            theme.warning,
+            theme.danger,
+            theme.muted_foreground,
+        );
+        let border = theme.border;
+        let mono = theme.mono_font_family.clone();
+        let cwd_label = self.term_cwd.display().to_string();
+
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(note)
+                            .child(cwd_label),
+                    )
+                    .when(self.term_running, |bar| {
+                        bar.child(
+                            Button::new("term-kill")
+                                .small()
+                                .danger()
+                                .label("■ Kill")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.terminal.kill();
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("term-clear")
+                            .small()
+                            .ghost()
+                            .label("Clear")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.term_lines.clear();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("terminal-output")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.term_scroll)
+                    .px_3()
+                    .py_1()
+                    .font_family(mono.clone())
+                    .text_sm()
+                    .when(self.term_lines.is_empty(), |box_el| {
+                        box_el.child(
+                            div()
+                                .text_color(note)
+                                .child("Run shell commands in the workspace directory (e.g. bl, samtools, bcftools, git)."),
+                        )
+                    })
+                    .children(self.term_lines.iter().map(|line| {
+                        let color = match line.kind {
+                            LineKind::Output => output,
+                            LineKind::Input => input,
+                            LineKind::Warning => warning,
+                            LineKind::Error => error,
+                            LineKind::Note => note,
+                        };
+                        div().text_color(color).child(line.text.clone())
+                    })),
+            )
+            .child(
+                div()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .key_context("Term")
+                    .on_action(cx.listener(Self::term_history_previous))
+                    .on_action(cx.listener(Self::term_history_next))
+                    .child(Input::new(&self.term_input).small()),
+            )
     }
 
     fn render_console(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4091,7 +4565,6 @@ impl Studio {
 
         v_flex()
             .size_full()
-            .child(panel_heading("Console", cx))
             .child(
                 div()
                     .id("console")
@@ -4825,7 +5298,7 @@ impl Render for Studio {
                                     .child(
                                         resizable_panel()
                                             .size(px(260.))
-                                            .child(self.render_console(cx)),
+                                            .child(self.render_bottom_pane(cx)),
                                     ),
                             ),
                         )

@@ -42,11 +42,19 @@ modes.
 - Left-sidebar **Git** tab (`Files | Examples | Help | Git`): branch name,
   staged/unstaged/untracked status, stage/unstage/stage-all, colored inline
   unified diff preview, jump-to-file, and commit.
+- Interactive **Terminal** tab beside Console (`Console | Terminal`): runs
+  workspace shell commands (`bl`, `samtools`, `bcftools`, `git`, etc.) with
+  streaming stdout/stderr, persistent `cd` directory tracking, `Up`/`Down`
+  command history, ANSI stripping, and instant process Kill.
 - Native multi-track Genome Browser (`View > Genome Browser` or `Genome Track`
   from any BED, GFF, VCF, SAM, BAM, or bigWig tab): pan/zoom across genomic
   regions, uses `bl-bio` indexed readers (`.bai`/`.csi`, `.tbi`, bigWig R-tree)
   with unindexed fallback, packed interval & read pileup lanes, alignment
-  coverage depth histograms, variant tracks, and signal tracks.
+  coverage depth histograms, variant tracks, signal tracks, and
+  click-to-inspect feature details with one-click `Zoom to Feature`.
+- Cross-platform GitHub Actions CI (`ci.yml`) and tagged Release workflow
+  (`release.yml`) packaging `biolang-studio` + `biolang-view` for Windows,
+  macOS, and Linux.
 - Workspace memory: reopens the last folder, open file tabs, active tab, and
   Pipe X-Ray preference when launched without CLI file arguments.
 - Cross-platform GitHub Actions CI (`windows`, `macos`, `ubuntu`) testing
@@ -85,7 +93,7 @@ modes.
 
 ## Later
 
-- Embedded terminal and remote runs: still in the Tauri workbench today.
+- Remote runs (SSH/cluster): still in the Tauri workbench today.
 - 3D structure viewing. The Tauri workbench uses NGL, a web library, and there
   is no native equivalent ready to use, so structures stay there for now.
 - Linked selection between the grid and plots.
