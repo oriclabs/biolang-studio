@@ -1,4 +1,7 @@
-# BioLang Studio
+# BioLang Studio (GPUI, retired)
+
+> **Retired.** This GPUI app is no longer developed. BioLang Studio continues as
+> the Tauri app in `biolang-apps`. See [RETIRED.md](RETIRED.md).
 
 A native desktop workbench for [BioLang](https://github.com/oriclabs/biolang),
 built on [GPUI](https://gpui-kit.com).
