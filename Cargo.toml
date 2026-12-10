@@ -1,3 +1,7 @@
+[workspace]
+resolver = "2"
+members = [".", "crates/biolang-epi", "crates/biolang-lab"]
+
 [package]
 name = "biolang-studio"
 version = "0.1.0"
@@ -21,13 +25,13 @@ name = "biolang-view"
 path = "src/bin/biolang_view.rs"
 
 [dependencies]
-bl-bio = { git = "https://github.com/oriclabs/biolang" }
-bl-core = { git = "https://github.com/oriclabs/biolang" }
-bl-fmt = { git = "https://github.com/oriclabs/biolang" }
-bl-language = { git = "https://github.com/oriclabs/biolang" }
-bl-lexer = { git = "https://github.com/oriclabs/biolang" }
-bl-parser = { git = "https://github.com/oriclabs/biolang" }
-bl-runtime = { git = "https://github.com/oriclabs/biolang", default-features = false, features = ["native"] }
+bl-bio = { git = "https://github.com/oriclabs/biolang", tag = "v1.7.2" }
+bl-core = { git = "https://github.com/oriclabs/biolang", tag = "v1.7.2" }
+bl-fmt = { git = "https://github.com/oriclabs/biolang", tag = "v1.7.2" }
+bl-language = { git = "https://github.com/oriclabs/biolang", tag = "v1.7.2" }
+bl-lexer = { git = "https://github.com/oriclabs/biolang", tag = "v1.7.2" }
+bl-parser = { git = "https://github.com/oriclabs/biolang", tag = "v1.7.2" }
+bl-runtime = { git = "https://github.com/oriclabs/biolang", tag = "v1.7.2", default-features = false, features = ["native"] }
 gpui-kit = "0.12"
 csv = "1"
 dirs = "6"

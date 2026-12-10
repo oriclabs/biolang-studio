@@ -13,6 +13,8 @@ const MAX_CANDIDATES: usize = 60;
 pub enum Kind {
     /// A variable alive in the session.
     Variable,
+    /// A column or record field offered after `.`.
+    Field,
     /// A name that appears in the document.
     Name,
     Function,
@@ -41,6 +43,25 @@ pub fn prefix_start(source: &str, offset: usize) -> usize {
         .map(char::len_utf8)
         .sum();
     offset - word
+}
+
+/// Suggestions for the word ending at byte `offset`, including dot-completions
+/// over live session table columns and record fields.
+pub fn candidates_with_vars(
+    source: &str,
+    offset: usize,
+    variables: &[crate::session::Variable],
+) -> Vec<Candidate> {
+    let offset = offset.min(source.len());
+    let start = prefix_start(source, offset);
+    if source[..start].ends_with('.') {
+        return crate::editor_lsp::dot_candidates(source, offset, variables);
+    }
+    let pairs: Vec<(String, String)> = variables
+        .iter()
+        .map(|v| (v.name.clone(), format!("{} {}", v.kind, v.summary)))
+        .collect();
+    candidates(source, offset, &pairs)
 }
 
 /// Suggestions for the word ending at byte `offset`. `variables` are the

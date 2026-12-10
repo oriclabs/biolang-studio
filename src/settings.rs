@@ -54,6 +54,36 @@ fn default_true() -> bool {
     true
 }
 
+fn default_layout() -> String {
+    "standard".to_string()
+}
+
+/// Stable 64-bit FNV-1a key for a project root path so each folder remembers
+/// its own open tabs, active tab, layout mode, Pipe X-Ray state, and REPL history.
+pub fn project_key(root: &Path) -> String {
+    let raw = root.to_string_lossy();
+    let normalized = if cfg!(target_os = "windows") {
+        raw.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+    } else {
+        raw.trim_end_matches('/').to_string()
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in normalized.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+pub fn project_file(root: &Path, suffix: &str) -> Option<PathBuf> {
+    Some(
+        dirs::config_dir()?
+            .join("biolang-studio")
+            .join("projects")
+            .join(format!("{}.{suffix}", project_key(root))),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenTab {
     pub path: PathBuf,
@@ -72,6 +102,8 @@ pub struct WorkspaceState {
     pub active_tab: Option<PathBuf>,
     #[serde(default = "default_true")]
     pub trace_pipes: bool,
+    #[serde(default = "default_layout")]
+    pub layout: String,
 }
 
 impl Default for WorkspaceState {
@@ -81,6 +113,7 @@ impl Default for WorkspaceState {
             open_tabs: Vec::new(),
             active_tab: None,
             trace_pipes: true,
+            layout: default_layout(),
         }
     }
 }
@@ -104,6 +137,23 @@ fn load_workspace_from(path: &Path) -> WorkspaceState {
 
 pub fn save_workspace(state: &WorkspaceState) {
     if let Some(path) = setting_file("workspace.json") {
+        save_workspace_to(state, &path);
+    }
+    if let Some(root) = &state.workspace {
+        save_project_workspace(root, state);
+    }
+}
+
+/// Load the last saved workspace state specifically for project folder `root`,
+/// if the user has opened it before.
+pub fn load_project_workspace(root: &Path) -> Option<WorkspaceState> {
+    let path = project_file(root, "json")?;
+    path.exists().then(|| load_workspace_from(&path))
+}
+
+/// Save per-project workspace state (tabs, active tab, layout, Pipe X-Ray).
+pub fn save_project_workspace(root: &Path, state: &WorkspaceState) {
+    if let Some(path) = project_file(root, "json") {
         save_workspace_to(state, &path);
     }
 }
@@ -167,6 +217,7 @@ mod tests {
             open_tabs: tabs,
             active_tab: Some(PathBuf::from("/project/script_1.bl")),
             trace_pipes: false,
+            layout: "analysis".to_string(),
         };
         save_workspace_to(&state, &path);
 
@@ -174,9 +225,14 @@ mod tests {
         assert_eq!(loaded.workspace, state.workspace);
         assert_eq!(loaded.active_tab, state.active_tab);
         assert!(!loaded.trace_pipes);
+        assert_eq!(loaded.layout, "analysis");
         assert_eq!(loaded.open_tabs.len(), MAX_SAVED_TABS);
         assert_eq!(loaded.open_tabs[0].path, PathBuf::from("/project/script_0.bl"));
         assert!(loaded.open_tabs[0].as_text);
+        assert_ne!(
+            project_key(Path::new("/project/alpha")),
+            project_key(Path::new("/project/beta"))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

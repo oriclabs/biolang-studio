@@ -28,6 +28,16 @@ impl History {
             .unwrap_or_default()
     }
 
+    /// Load REPL history scoped to project folder `root`, falling back to the
+    /// global history when no project is open.
+    pub fn load_for_project(root: Option<&Path>) -> Self {
+        let path = root
+            .and_then(|dir| crate::settings::project_file(dir, "history.json"))
+            .filter(|p| p.exists())
+            .or_else(history_file);
+        path.map(|p| Self::load_from(&p)).unwrap_or_default()
+    }
+
     fn load_from(path: &Path) -> Self {
         let Ok(text) = std::fs::read_to_string(path) else {
             return Self::default();
@@ -52,6 +62,16 @@ impl History {
     pub fn save(&self) {
         if let Some(path) = history_file() {
             self.save_to(&path);
+        }
+    }
+
+    /// Persist REPL history to the active project's history file (and global
+    /// history when no project folder is open).
+    pub fn save_for_project(&self, root: Option<&Path>) {
+        if let Some(path) = root.and_then(|dir| crate::settings::project_file(dir, "history.json")) {
+            self.save_to(&path);
+        } else {
+            self.save();
         }
     }
 

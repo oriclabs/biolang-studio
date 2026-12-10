@@ -54,6 +54,8 @@ pub enum Command {
         /// running a selection or statement with Ctrl+Enter).
         line_offset: usize,
     },
+    /// Reset the interpreter to a clean state, clearing all user variables.
+    Reset,
 }
 
 pub enum Event {
@@ -85,6 +87,8 @@ pub struct Variable {
     pub name: String,
     pub kind: String,
     pub summary: String,
+    /// Table column names or Record keys, used for dot-completions and hover docs.
+    pub fields: Vec<String>,
 }
 
 pub struct Session {
@@ -159,7 +163,26 @@ fn worker(
             echo_value,
             trace,
             line_offset,
-        } = command;
+        } = command
+        else {
+            interrupt.store(false, Ordering::Relaxed);
+            bl_core::warnings::reset();
+            interpreter = Interpreter::new();
+            builtins = interpreter
+                .env()
+                .list_global_vars()
+                .into_iter()
+                .map(|(name, _)| name.to_string())
+                .collect();
+            let _ = events.unbounded_send(Event::Finished {
+                error: None,
+                stopped: false,
+                elapsed: Duration::ZERO,
+                variables: Vec::new(),
+                pipe_stages: Vec::new(),
+            });
+            continue;
+        };
         // A stop pressed after the last run ended must not cancel this one,
         // and warnings raised in an earlier run should be shown again if a
         // later run hits the same condition.
@@ -342,10 +365,23 @@ fn variables(interpreter: &Interpreter, builtins: &HashSet<String>) -> Vec<Varia
             name: name.to_string(),
             kind: value.type_of().to_string(),
             summary: summarize(value),
+            fields: extract_fields(value),
         })
         .collect();
     variables.sort_by(|left, right| left.name.cmp(&right.name));
     variables
+}
+
+fn extract_fields(value: &Value) -> Vec<String> {
+    match value {
+        Value::Table(table) => table.columns.iter().take(128).cloned().collect(),
+        Value::Record(map) => {
+            let mut keys: Vec<String> = map.keys().take(128).cloned().collect();
+            keys.sort();
+            keys
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn summarize(value: &Value) -> String {
@@ -358,6 +394,17 @@ fn summarize(value: &Value) -> String {
         Value::List(items) => format!("{} items", group_thousands(items.len())),
         Value::Map(entries) | Value::Record(entries) => format!("{} fields", entries.len()),
         Value::Matrix(matrix) => format!("{} × {}", matrix.nrow, matrix.ncol),
+        Value::DNA(seq) => format!(
+            "{} bp · GC {:.1}%",
+            group_thousands(seq.data.len()),
+            bl_core::bio_core::seq_ops::gc_content(&seq.data) * 100.0
+        ),
+        Value::RNA(seq) => format!(
+            "{} nt · GC {:.1}%",
+            group_thousands(seq.data.len()),
+            bl_core::bio_core::seq_ops::gc_content(&seq.data) * 100.0
+        ),
+        Value::Protein(seq) => format!("{} aa", group_thousands(seq.data.len())),
         Value::Function { .. } => "function".to_string(),
         other => one_line(&other.to_string(), 80),
     }
@@ -691,5 +738,29 @@ rows
         assert!(!stages[0].failed);
         assert!(stages[1].failed);
         assert_eq!(stages[1].rows_out, "failed");
+
+        // 3. Non-ASCII comments above a pipeline still report exact line & stage text.
+        let unicode = "# ─── 濃度 ───\n# ─── 解析 ───\n\nlet nums = [1, 2, 3]\nnums |> map(|n| n + 1)\n";
+        let (error, stages) = run_traced(unicode, 0, &mut events);
+        assert_eq!(error, None);
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0].line, 5);
+        assert_eq!(stages[0].stage, "map(|n| n + 1)");
+    }
+
+    #[test]
+    fn restarting_the_session_clears_user_variables_and_keeps_working() {
+        let (session, mut events) = Session::start();
+        let (_, _, error, vars) = run_to_end(&session, &mut events, "let temp = 99", false);
+        assert_eq!(error, None);
+        assert!(vars.iter().any(|v| v.name == "temp"));
+
+        let (_, _, error, _, vars) = finish(&mut events, || session.send(Command::Reset));
+        assert_eq!(error, None);
+        assert!(vars.is_empty());
+
+        let (output, _, error, _) = run_to_end(&session, &mut events, "1 + 2", true);
+        assert_eq!(error, None);
+        assert_eq!(output.trim(), "3");
     }
 }

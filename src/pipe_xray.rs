@@ -221,7 +221,8 @@ fn format_duration(seconds: f64) -> String {
 }
 
 fn extract_snippet(source: &str, start: usize, end: usize) -> String {
-    let text = source.get(start..end.min(source.len())).unwrap_or("");
+    let range = crate::offsets::char_range_to_bytes(source, start, end);
+    let text = source.get(range).unwrap_or("");
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > MAX_STAGE_CHARS {
         let cut: String = flat.chars().take(MAX_STAGE_CHARS - 1).collect();
@@ -231,7 +232,8 @@ fn extract_snippet(source: &str, start: usize, end: usize) -> String {
     }
 }
 
-/// Fast byte-offset -> 1-based line number lookup.
+/// Fast character-offset -> 1-based line number lookup (matches `bl-lexer`
+/// `Span` character indices even when earlier lines contain multi-byte UTF-8).
 struct LineIndex {
     line_starts: Vec<usize>,
 }
@@ -239,16 +241,18 @@ struct LineIndex {
 impl LineIndex {
     fn new(source: &str) -> Self {
         let mut line_starts = vec![0];
-        for (index, byte) in source.bytes().enumerate() {
-            if byte == b'\n' {
-                line_starts.push(index + 1);
+        for (char_index, ch) in source.chars().enumerate() {
+            if ch == '\n' {
+                line_starts.push(char_index + 1);
             }
         }
         Self { line_starts }
     }
 
-    fn line_of(&self, offset: usize) -> usize {
-        self.line_starts.partition_point(|&start| start <= offset).max(1)
+    fn line_of(&self, char_offset: usize) -> usize {
+        self.line_starts
+            .partition_point(|&start| start <= char_offset)
+            .max(1)
     }
 }
 
@@ -365,5 +369,25 @@ mod tests {
         assert!(views[0].failed);
         assert_eq!(views[0].flow_label(), "50 → failed");
         assert!(summary(&views).contains("failed at L1"));
+    }
+
+    #[test]
+    fn non_ascii_comments_keep_exact_stage_line_and_snippet() {
+        let source = "# ─── 濃度 ───\n# ─── 解析 ───\n\nlet nums = [1, 2, 3]\nnums |> map(|n| n + 1)\n";
+        let stage_byte_start = source.find("map(|n| n + 1)").unwrap();
+        let stage_char_start = source[..stage_byte_start].chars().count();
+        let stage_char_end = stage_char_start + "map(|n| n + 1)".chars().count();
+        let stages = vec![make_stage(
+            Span::new(stage_char_start, stage_char_end),
+            PipeSize::Count(3),
+            Some(PipeSize::Count(3)),
+            1,
+            0,
+        )];
+
+        let views = build(&stages, None, source, 0);
+        assert_eq!(views[0].line, 5);
+        assert_eq!(views[0].place, "L5");
+        assert_eq!(views[0].stage, "map(|n| n + 1)");
     }
 }
